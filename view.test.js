@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   stageLayout, allLayout, fanLimit, arcSpacing, arcAlpha, arcFlicker, arcFade, arcDots, spacingFactor,
-  reconcileArcs, pickLabels, metresText, roomLine, noteText, stripX,
+  reconcileArcs, pickLabels, metresText, roomLine, noteText, stripX, deskBottom, noEchoLabel, ARC_FLOOR, DOT_MIN,
 } from './view.js';
 
 const deg = (r) => r * 180 / Math.PI;
@@ -13,16 +13,29 @@ test('stage: fixed 3 m, sizes from the layout', () => {
   const d = stageLayout(1440, 900, true);
   assert.deepEqual([d.o.x, d.o.y, d.top, d.S, d.left, d.right], [720, 804, 160, 214, 24, 1416]);
   const p = stageLayout(390, 844, true);
-  assert.deepEqual([p.o.y, p.top, p.S, p.left, p.right], [636, 150, 162, 16, 374]);
+  assert.deepEqual([p.o.y, p.top, p.S, p.left, p.right], [596, 192, 134, 16, 374]);
   assert.equal(stageLayout(390, 844, false).o.y, 740);
   assert.equal(stageLayout(1440, 900, false).o.y, stageLayout(1440, 900, true).o.y);
+});
+
+test('the foot of a wide stage keeps 16 px between the laptop label and the note', () => {
+  assert.equal(deskBottom(0), 96);
+  assert.equal(deskBottom(44), 96);
+  assert.equal(deskBottom(66), 116);
+  assert.equal(stageLayout(1440, 900, true, 88).o.y, 900 - 138);
+  assert.equal(allLayout(1100, 800, 88).hero.o.y, 800 - 138);
 });
 
 test('fan: 70 degrees, or the screen edge when that is narrower', () => {
   const d = stageLayout(1440, 900, true), p = stageLayout(390, 844, true);
   assert.ok(Math.abs(deg(fanLimit(d, 3)) - 70) < 1e-9);
   assert.ok(Math.abs(deg(fanLimit(d, 0.01)) - 70) < 1e-9);
-  assert.ok(Math.abs(deg(fanLimit(p, 3)) - deg(Math.asin(179 / 486))) < 1e-9);
+  // the left axis takes 24 px, so a phone's fan is 155 px a side: 80% of its width, under the 84% cap
+  assert.ok(Math.abs(deg(fanLimit(p, 3)) - deg(Math.asin(155 / (134 * 3)))) < 1e-9);
+  for (const w of [320, 390, 600]) {
+    const l = stageLayout(w, 844, true);
+    assert.ok(2 * l.S * 3 * Math.sin(fanLimit(l, 3)) <= 0.84 * w + 1e-9, `${w}`);
+  }
   assert.ok(deg(fanLimit(allLayout(1440, 900).hero, 3)) < 70);
 });
 
@@ -38,9 +51,20 @@ test('All view: the the layout rectangles', () => {
   const p = allLayout(390, 844);
   assert.equal(p.wide, false);
   assert.equal(p.hairline, null);
-  assert.deepEqual([p.hero.o.x, p.hero.o.y, p.hero.S, p.range.y], [195, 392, 93, 68]);
-  assert.deepEqual([p.doppler.y, p.doppler.strip.y, p.doppler.strip.h, p.breathing.y, p.breathing.strand.y, p.breathing.strand.h], [412, 440, 60, 512, 540, 70]);
+  assert.deepEqual([p.hero.o.x, p.hero.o.y, p.hero.S, p.range.y], [195, 376, 77, 68]);
+  assert.deepEqual([p.doppler.y, p.doppler.strip.y, p.doppler.strip.h, p.breathing.y, p.breathing.strand.y, p.breathing.strand.h], [416, 444, 60, 516, 566, 46]);
+  assert.ok(p.doppler.y - (p.hero.o.y + 22) >= 16, 'device label clears the Doppler header');
+  assert.ok(p.breathing.strand.y - (p.breathing.y + 31) >= 16, 'wave clears the breathing header');
   assert.equal(p.doppler.strip.w, 358);
+});
+
+test('All, short windows: the side panels end above the stage foot, and 900 tall is unchanged', () => {
+  for (const [w, h] of [[1280, 600], [1100, 800], [1440, 900], [1000, 560]]) {
+    const a = allLayout(w, h), end = a.breathing.state.y + 24;
+    assert.ok(end <= a.hero.o.y, `${w}x${h}: panels end at ${end}`);
+    assert.ok(a.breathing.y >= a.doppler.state.y + 24, `${w}x${h}: panels do not overlap`);
+  }
+  assert.equal(allLayout(1280, 600).doppler.strip.h, 100);
 });
 
 test('arcs: stronger echo, denser and brighter, within the caps', () => {
@@ -48,12 +72,14 @@ test('arcs: stronger echo, denser and brighter, within the caps', () => {
   assert.equal(arcSpacing(40), 7);
   assert.equal(arcSpacing(20), 7);
   assert.equal(arcSpacing(12), 10);
-  assert.equal(arcAlpha(0), 0.35);
-  assert.equal(arcAlpha(10), 0.6);
+  assert.equal(ARC_FLOOR, 0.45);
+  assert.ok(DOT_MIN >= 1.8);
+  assert.equal(arcAlpha(0), 0.45);
+  assert.equal(arcAlpha(8), 0.65);
   assert.equal(arcAlpha(80), 0.7);
 });
 
-test('arc flicker is slow and small, and the drawn alpha never goes under .35', () => {
+test('arc flicker is slow and small, and the drawn alpha never goes under .45', () => {
   const d = { T: 3, p1: 0, p2: 0 };
   let lo = 9, hi = 0;
   for (let t = 0; t < 30; t += 0.01) { const f = arcFlicker(d, t); lo = Math.min(lo, f); hi = Math.max(hi, f); }
@@ -117,6 +143,13 @@ test('labels: rounded, and the stronger of two close ones wins', () => {
     { x: 100, y: 100, excessDb: 10, text: 'a' }, { x: 100, y: 110, excessDb: 30, text: 'b' }, { x: 100, y: 140, excessDb: 5, text: 'c' },
   ], 18);
   assert.deepEqual(kept.map((k) => k.text).sort(), ['b', 'c']);
+});
+
+test('the range readout does not say NO ECHO next to a drawn steady echo', () => {
+  assert.equal(noEchoLabel([]), 'No echo');
+  assert.equal(noEchoLabel(null), 'No echo');
+  assert.equal(noEchoLabel([{ range: 3.4 }]), 'No echo');
+  assert.equal(noEchoLabel([{ range: 1.3 }]), 'No motion');
 });
 
 test('ROOM line: the layout wording', () => {

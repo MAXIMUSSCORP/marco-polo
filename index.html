@@ -5,7 +5,7 @@
 <title>Ultrasound sonar</title>
 <link rel="icon" href="data:,">
 <style>
-  :root { color-scheme: dark; --grey: #a6a6a6; --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
+  :root { color-scheme: dark; --grey: #a6a6a6; /* secondary text: at least #a3a3a3 and 12px */ --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
   body { margin: 0; overflow: hidden; background: #000; color: #fff; font: 15px/1.45 system-ui, sans-serif; }
   [hidden] { display: none !important; }
   p, h1, h2 { margin: 0; }
@@ -71,6 +71,9 @@
     #panel button { min-height: 44px; }
     #readout { top: 76px; }
     #room { top: 136px; }
+    /* under the room line (two lines on a phone), 16 px clear of it */
+    #trace { top: 192px; right: 16px; }
+    #trace button { min-height: 44px; }
     #r-value { font-size: 40px; }
     #r-unit { font-size: 18px; }
     body[data-mode=all] #readout, .head { display: flex; justify-content: space-between; align-items: baseline; }
@@ -78,12 +81,13 @@
     body[data-mode=all] #r-unit, .unit { font-size: 16px; }
     body[data-mode=all] #p-range { text-align: left; }
     body[data-mode=all] #room, body[data-mode=all] #r-state { text-align: center; }
+    body[data-mode=all] #p-range #readout { justify-content: center; gap: 12px; }
     #panel h1 { font-size: 24px; }
-    #bottom { display: flex; flex-direction: column; gap: 6px; position: fixed; left: 16px; right: 16px; bottom: 8px; font-size: 13px; line-height: 1.35; text-align: center; }
+    #bottom { display: flex; flex-direction: column; gap: 6px; position: fixed; left: 16px; right: 16px; bottom: max(8px, env(safe-area-inset-bottom)); font-size: 13px; line-height: 1.35; text-align: center; }
     #note, #status, fieldset { position: static; transform: none; width: auto; max-width: none; }
     #note { order: 1; }
-    fieldset { order: 2; }
-    #status { order: 3; }
+    #status { order: 2; }
+    fieldset { order: 3; }
     fieldset { display: flex; }
     fieldset label { flex: 1; min-width: 0; padding: 0 4px; font-size: 13px; }
     #diag { display: none; }

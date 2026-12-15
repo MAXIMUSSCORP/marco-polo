@@ -5,7 +5,7 @@ import {
 import { simulate } from './demo.js';
 import {
   ARC_POOL, STAGE_M, allLayout, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit, metresText, noteText, pickLabels,
-  reconcileArcs, roomLine, roundTo, spacingFactor, stageLayout, stripX,
+  ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, noEchoLabel, reconcileArcs, roomLine, roundTo, spacingFactor, stageLayout, stripX,
 } from './view.js';
 
 const LEVEL = 0.2;
@@ -569,7 +569,7 @@ function spawn(dot) {
   if (dots.length >= POOL) return;
   dots.push({
     born: performance.now(),
-    size: 1.4 + 0.9 * Math.random() ** 2,
+    size: DOT_MIN + 0.5 * Math.random() ** 2,
     velocity: 0, fadeIn: 180, hold: 400 + 800 * Math.random(), fadeOut: 900,
     ...twinkle(), ...dot,
   });
@@ -608,9 +608,11 @@ function spawnDoppler(hits, strip) {
 }
 
 // The room list changes with the page's own steady-echo list; positions are fixed for an arc's life.
+// the note's height keeps the stage's foot (the `laptop` label) 16 px clear of it; it only changes with the mode and the window
+const noteHeight = () => ($('note').hidden ? 0 : $('note').offsetHeight);
 function stageNow(name = mode()) {
   const c = $('cloud');
-  return name === 'all' ? allLayout(c.clientWidth, c.clientHeight).hero : stageLayout(c.clientWidth, c.clientHeight, view === 'running');
+  return name === 'all' ? allLayout(c.clientWidth, c.clientHeight, noteHeight()).hero : stageLayout(c.clientWidth, c.clientHeight, view === 'running', noteHeight());
 }
 
 function syncArcs(s) {
@@ -650,7 +652,7 @@ function drawStage(lay) {
   for (let d = 1; d <= STAGE_M; d++) g.fillText(`${d} m`, left + 12, o.y - S * d + 4);
   g.fillRect(o.x - 14, o.y, 28, 1);
   g.textAlign = 'center';
-  g.fillText('laptop', o.x, o.y + 18);
+  g.fillText(lay.w < 640 ? 'device' : 'laptop', o.x, o.y + 18);
   paint(o.x, o.y, 3, 1);
 }
 
@@ -663,19 +665,25 @@ function drawArcs(now, lay, step) {
     const peak = arcAlpha(a.excessDb);
     for (const d of a.dots) {
       const r = Math.max(0, a.range + d.dr), p = place(r, d.u * fanLimit(lay, r), lay);
-      paint(p.x, p.y, 1.4, (still ? peak : Math.max(0.35, peak * arcFlicker(d, now / 1000))) * fade);
+      paint(p.x, p.y, DOT_MIN, (still ? peak : Math.max(ARC_FLOOR, peak * arcFlicker(d, now / 1000))) * fade);
     }
     if (a.gone === null) {
       const lim = fanLimit(lay, a.range), end = place(a.range, lim, lay);
-      // above the arc's end; below it where the screen edge cut the arc short
-      tags.push({ x: end.x - 8, y: end.y + (lim < degrees(70) - 1e-6 ? 14 : -10), excessDb: a.excessDb, text: metresText(a.range, step) });
+      tags.push({ end, lim, r: a.range, excessDb: a.excessDb, text: metresText(a.range, step) });
     }
   }
   g.globalAlpha = 1;
   g.font = `13px ${MONO}`;
   g.fillStyle = '#a6a6a6';
-  g.textAlign = 'right';
-  for (const t of pickLabels(tags, 18)) g.fillText(t.text, t.x, t.y);
+  g.textAlign = 'center';
+  // 16 px outside the arc's end along the line out from the laptop (the box's near edge), or below the end when the screen has no room
+  const out = tags.map((t) => {
+    const half = g.measureText(t.text).width / 2, ux = Math.sin(t.lim), uy = -Math.cos(t.lim);
+    // no room outside on a phone: below the arc's end, which nothing else reaches
+    if (t.end.x + ux * 16 + 2 * half > lay.w - 8) return { ...t, x: clamp(t.end.x, 8 + half, lay.w - 8 - half), y: t.end.y + 16 + 10 };
+    return { ...t, x: t.end.x + ux * (16 + half), y: t.end.y + uy * (16 + 7) + 4 };
+  });
+  for (const t of pickLabels(out, 18)) g.fillText(t.text, t.x, t.y);
 }
 
 const REACH = 1.45; // metres
@@ -714,14 +722,14 @@ function drawDots(now, lay) {
 // All: speed on a horizontal axis, away to the left. Nothing is drawn between the two guard ticks: slower does not show.
 function drawStrip(now, strip, drawH, s) {
   const mid = strip.y + drawH / 2, perHz = C / (2 * s.fc);
-  const vmax = (s.dual ? DUAL.dopplerMaxHz : DOPPLER.maxHz) * perHz, guard = DOPPLER.guardHz * perHz;
+  const vmax = Math.min((s.dual ? DUAL.dopplerMaxHz : DOPPLER.maxHz) * perHz, STRIP_MAX_MS), guard = DOPPLER.guardHz * perHz;
   const zero = strip.x + strip.w / 2, gx = stripX(guard, vmax, strip) - zero;
   g.globalAlpha = 1;
-  g.fillStyle = 'rgba(255,255,255,.25)';
-  g.fillRect(strip.x + 8, mid, zero - gx - strip.x - 8, 1);
-  g.fillRect(zero + gx, mid, strip.x + strip.w - 8 - zero - gx, 1);
-  g.fillRect(zero - gx, mid - 4, 1, 9);
-  g.fillRect(zero + gx, mid - 4, 1, 9);
+  g.fillStyle = '#888';
+  g.fillRect(strip.x + 8, mid - 1, zero - gx - strip.x - 8, 2);
+  g.fillRect(zero + gx, mid - 1, strip.x + strip.w - 8 - zero - gx, 2);
+  g.fillRect(zero - gx - 1, mid - 5, 2, 11);
+  g.fillRect(zero + gx - 1, mid - 5, 2, 11);
   g.font = `13px ${MONO}`;
   g.fillStyle = '#a6a6a6';
   g.textAlign = 'left';
@@ -748,7 +756,7 @@ function drawStrand(now, x0, width, top, height, compact = false) {
     STRAND[i].forEach((d, j) => {
       if (compact && j > 2) return;
       const alpha = j ? 0.55 : 0.9 + 0.1 * fresh;
-      paint(x, y + (compact ? d.dy * 6 / 11 : d.dy), 1.4, alpha * shimmer(d, now));
+      paint(x, y + (compact ? d.dy * 6 / 11 : d.dy), DOT_MIN, alpha * shimmer(d, now));
     });
   });
 }
@@ -764,7 +772,7 @@ function head(p, label, value = '—', unit = '') {
 
 const rangeHead = (s, now, step) => {
   if (lastRange && now - lastRange.t < 500) head('r', 'Range', `≈ ${roundTo(lastRange.range, step).toFixed(step >= 0.1 ? 1 : 2)}`, 'm');
-  else head('r', s.rangeStatus === 'live' && s.rdeaf < 48 ? 'No echo' : 'Range');
+  else head('r', s.rangeStatus === 'live' && s.rdeaf < 48 ? noEchoLabel(s.room) : 'Range');
 };
 const dopplerHead = (p, s, now) => {
   if (s.toneLost) head(p, 'Doppler');
@@ -795,7 +803,7 @@ function updateReadouts(s, now, name) {
 // In All the three panels sit where the layout puts them; everywhere else the stylesheet does.
 let placed = '';
 function placeDom(all) {
-  const key = all ? `${innerWidth}x${innerHeight}` : '';
+  const key = all ? `${innerWidth}x${innerHeight}x${all.hero.o.y}` : '';
   if (key === placed) return;
   placed = key;
   const at = (id, r, extra = {}) => {
@@ -809,7 +817,7 @@ function placeDom(all) {
     $(id).style.top = panel ? `${panel.state.y - panel.y}px` : '';
   }
   at('note', all?.note && { x: all.note.x - Math.min(all.note.w, 880) / 2, y: 0, w: Math.min(all.note.w, 880) }, { transform: 'none', top: 'auto' });
-  at('status', all?.status && { x: all.status.x, y: 0, w: all.status.w }, { top: 'auto', 'max-width': 'none' });
+  at('status', all?.status && { x: all.status.x, y: 0, w: all.status.w }, { top: 'auto', bottom: '16px', 'max-width': 'none' });
 }
 
 function draw(now) {
@@ -828,14 +836,14 @@ function draw(now) {
 
   const name = mode(), running = view === 'running', s = session;
   document.body.dataset.mode = name;
-  const all = name === 'all' ? allLayout(width, height) : null;
+  const all = name === 'all' ? allLayout(width, height, noteHeight()) : null;
   const wide = width > 600;
   if (name === 'breathing') {
     // the single breathing screen is the design's: no arcs, the strand across the stage
     const top = wide ? 160 : 150, bottom = wide ? 96 : running ? 176 : 104;
     if (running) drawStrand(now, 24, width - 48, top, height - top - bottom);
   } else {
-    const lay = all ? all.hero : stageLayout(width, height, running);
+    const lay = all ? all.hero : stageLayout(width, height, running, noteHeight());
     drawStage(lay);
     if (running) {
       if (all?.hairline) {
@@ -846,7 +854,7 @@ function draw(now) {
       drawDots(now, lay);
       if (all) {
         drawStrip(now, all.doppler.strip, wide ? all.doppler.strip.h : 44, s);
-        drawStrand(now, all.breathing.strand.x + 8, all.breathing.strand.w - 16, all.breathing.strand.y, wide ? all.breathing.strand.h : 54, true);
+        drawStrand(now, all.breathing.strand.x + 8, all.breathing.strand.w - 16, all.breathing.strand.y, all.breathing.strand.h, true);
       }
     }
   }
