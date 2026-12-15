@@ -4,8 +4,9 @@ import {
 } from './dsp.js';
 import { simulate } from './demo.js';
 import {
-  ARC_POOL, STAGE_M, allLayout, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit, metresText, noteText, pickLabels,
-  ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, noEchoLabel, reconcileArcs, roomLine, roundTo, spacingFactor, stageLayout, stripX,
+  ARC_POOL, STAGE_M, allLayout, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit,
+  ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, LABEL_PITCH, labelAlpha, labelDots, labelFade, labelTexts, layoutLabels,
+  noEchoLabel, reconcileArcs, roomLine, roundTo, spacingFactor, stageLayout, stripX,
 } from './view.js';
 
 const LEVEL = 0.2;
@@ -46,11 +47,9 @@ function show(next, text = IDLE_TEXT) {
   $('stop').hidden = !busy;
   if (hadFocus) $(busy ? 'stop' : 'start').focus();
   setText('panel-text', text);
-  $('panel-warn').hidden = next !== 'idle' || DEMO;
   $('panel').querySelector('h1').classList.toggle('quiet', next === 'testing' || next === 'failed');
   $('progress').hidden = true;
   $('readout').hidden = next !== 'running';
-  $('note').hidden = next !== 'running';
   if (!busy) $('diag').textContent = '';
 }
 
@@ -352,10 +351,9 @@ function onRange(s, x) {
     s.fill = 0;
     const r = rangeStep(s.range, s.segment, s.tx, s.fs, DIRECT_PATH_M, s.dual ?? undefined);
     s.range = r.state;
-    if (s.trace?.state === 'recording' && s.trace.kind === 'range') traceRange(s, r);
+    if (s.trace?.state === 'recording') traceRange(s, r);
     s.rangeStatus = r.status;
     s.room = r.status === 'live' ? r.room : [];
-    s.blindM = r.blindM;
     if (s.dual) {
       // the tone carries on whatever the chirps do: no failure, no say(), no clearing of the Doppler dots
       s.rdeaf = r.status === 'no-signal' ? s.rdeaf + 1 : 0;
@@ -408,12 +406,11 @@ function startTrace(s) {
   if (DELAY) setTimeout(go, DELAY * 1000); else go();
 }
 
+const rangeTrace = () => ({ t: [], status: [], mag: [], phase: [], background: [], room: [], tracks: [] });
+
 function beginTrace(s) {
   if (s.mode === 'range') {
-    s.trace = {
-      state: 'recording', kind: 'range', began: new Date().toISOString(), live: 'Recording.',
-      t: [], status: [], mag: [], phase: [], background: [], room: [],
-    };
+    s.trace = { state: 'recording', kind: 'range', began: new Date().toISOString(), live: 'Recording.', ...rangeTrace() };
     return;
   }
   const decim = Math.round(s.fs / 1000);
@@ -422,6 +419,8 @@ function beginTrace(s) {
   s.trace = {
     state: 'recording', began: new Date().toISOString(), decim, start, n1: start, raw1: new Float32Array(0), rate: s.fs / decim,
     ch: [{ re: [], im: [] }, { re: [], im: [] }], frames: [], breaths: [], levels: [], live: 'Recording.', liveAt: 0, mono: false,
+    // Doppler and All also send chirps: their range data is kept alongside the tone, as a Range recording keeps it
+    range: s.tx ? rangeTrace() : null,
   };
 }
 
@@ -450,7 +449,8 @@ function traceChunk(s, bb, n0, pos, y) {
     const w = Math.min(n, 256), tail = (c, k) => t.ch[c][k].slice(n - w, n);
     const r = interChannel(tail(0, 're'), tail(0, 'im'), tail(1, 're'), tail(1, 'im'));
     t.levels.push({ t: n / t.rate, ...r });
-    t.live = `Recording ${Math.floor(n / t.rate)} of ${TRACE_SECONDS} s. ch0 vs ch1, echo: ${r.levelDb.toFixed(1)} dB, `
+    // All has little room beside its panels: the channel figures are in the file, the screen only counts
+    t.live = s.mode === 'all' ? `Recording ${Math.floor(n / t.rate)} of ${TRACE_SECONDS} s.` : `Recording ${Math.floor(n / t.rate)} of ${TRACE_SECONDS} s. ch0 vs ch1, echo: ${r.levelDb.toFixed(1)} dB, `
       + `${Math.round(r.phase * 180 / Math.PI)} deg (coherence ${r.coherence.toFixed(2)}). Carrier: `
       + `${r.carrierLevelDb.toFixed(1)} dB, ${Math.round(r.carrierPhase * 180 / Math.PI)} deg.`;
   }
@@ -461,24 +461,30 @@ function traceChunk(s, bb, n0, pos, y) {
 }
 
 // Range recording: each chirp period's matched-filter output over the range bins, direct sound at bin 0, the clock-creep
-// correction already applied (so a still reflector keeps its phase); the learned background once a second; the room list every period.
+// correction already applied (so a still reflector keeps its phase); the learned background once a second; the room list every period,
+// and every track (candidates too) so that a wall that will not hold can be seen coming and going.
 const rangeBins = (s) => Math.ceil(2 * (ROOM.max + 0.3) / C * s.fs);
 
 function traceRange(s, r) {
-  const t = s.trace, bins = rangeBins(s), time = t.t.length * RANGE_PERIOD / s.fs;
+  const t = s.trace, d = t.kind === 'range' ? t : t.range;
+  if (!d) return;
+  const bins = rangeBins(s), time = d.t.length * RANGE_PERIOD / s.fs;
   const polar = (re, im) => [Array.from(re.subarray(0, bins), (v, i) => Math.hypot(v, im[i])), Array.from(re.subarray(0, bins), (v, i) => Math.atan2(im[i], v))];
-  t.t.push(time);
-  t.status.push(r.status);
+  d.t.push(time);
+  d.status.push(r.status);
   const [mag, phase] = r.profile ? polar(r.profile.re, r.profile.im) : [null, null];
-  t.mag.push(mag);
-  t.phase.push(phase);
-  t.room.push(r.status === 'live' ? r.room : null);
-  if (r.state.bgRe && t.t.length % Math.round(s.fs / RANGE_PERIOD) === 1) {
+  d.mag.push(mag);
+  d.phase.push(phase);
+  d.room.push(r.status === 'live' ? r.room : null);
+  d.tracks.push(r.state.tracks?.map((k) => [k.id, k.lag, k.amp, k.confirmed ? 1 : 0]) ?? []);
+  if (r.state.bgRe && d.t.length % Math.round(s.fs / RANGE_PERIOD) === 1) {
     const [m, p] = polar(r.state.bgRe, r.state.bgIm);
-    t.background.push({ t: time, mag: m, phase: p });
+    d.background.push({ t: time, mag: m, phase: p });
   }
-  t.live = `Recording ${Math.floor(time)} of ${TRACE_SECONDS} s. Chirp ${r.status}.`;
-  if (time >= TRACE_SECONDS) t.state = 'done';
+  if (t.kind === 'range') {
+    t.live = `Recording ${Math.floor(time)} of ${TRACE_SECONDS} s. Chirp ${r.status}.`;
+    if (time >= TRACE_SECONDS) t.state = 'done';
+  }
 }
 
 function traceFrame(s, frame) {
@@ -501,34 +507,43 @@ function download(s, body, digits) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+// The same range fields in the Range file and, under `range`, in the Doppler and All files.
+function rangeBody(s, d) {
+  const chirp = s.dual ? { f0: s.dual.f0, f1: s.dual.f1, period: RANGE_PERIOD, toneHz: s.dual.tone } : { f0: 18000, f1: 20500, period: RANGE_PERIOD };
+  return {
+    chirp, periodSeconds: RANGE_PERIOD / s.fs, bins: d.mag.find((m) => m)?.length ?? 0, binMetres: C / s.fs / 2, directPathM: DIRECT_PATH_M,
+    note: 'Bin i is i samples after the direct speaker-to-mic sound, so range = i * binMetres + directPathM / 2. mag and phase (radians) '
+      + 'hold one chirp period each, null while the page is still finding the direct sound. status is the page\'s own state for that period. '
+      + 'background is the learned still room once a second; room is the steady echoes {id, range, excessDb, heldS} the page reported, null before it is live; '
+      + 'tracks lists every track each period as [id, bin, amplitude, confirmed], candidates included.',
+    t: d.t, status: d.status, mag: d.mag, phase: d.phase, background: d.background, room: d.room, tracks: d.tracks,
+  };
+}
+
 function saveTrace(s) {
   const t = s.trace;
   if (t?.state !== 'done') return;
   if (t.kind === 'range') {
     return download(s, {
-      format: 'sonar-trace-range-1', mode: 'range', startedAt: t.began, sampleRate: s.fs,
-      chirp: { f0: 18000, f1: 20500, period: RANGE_PERIOD }, periodSeconds: RANGE_PERIOD / s.fs,
-      bins: t.mag.find((m) => m)?.length ?? 0, binMetres: C / s.fs / 2, directPathM: DIRECT_PATH_M,
-      selfTest: s.passed, track: s.track, userAgent: navigator.userAgent,
-      note: 'Bin i is i samples after the direct speaker-to-mic sound, so range = i * binMetres + directPathM / 2. mag and phase (radians) '
-        + 'hold one chirp period each, null while the page is still finding the direct sound. status is the page\'s own state for that period. '
-        + 'background is the learned still room once a second; room is the steady echoes {range, excessDb} the page reported, null before it is live.',
-      t: t.t, status: t.status, mag: t.mag, phase: t.phase, background: t.background, room: t.room,
+      format: 'sonar-trace-range-2', mode: 'range', startedAt: t.began, sampleRate: s.fs,
+      selfTest: s.passed, track: s.track, userAgent: navigator.userAgent, ...rangeBody(s, t),
     }, 4);
   }
   const channels = t.mono ? [t.ch[0]] : t.ch;
   const body = {
-    format: 'sonar-trace-1', mode: s.mode, startedAt: t.began, carrierHz: s.fc, sampleRate: s.fs, basebandRate: t.rate,
+    format: 'sonar-trace-2', mode: s.mode, startedAt: t.began, carrierHz: s.fc, sampleRate: s.fs, basebandRate: t.rate,
     selfTest: s.passed, track: s.track, userAgent: navigator.userAgent,
-    note: 'channels[i] is mic channel i, complex baseband (re, im) at carrierHz. levels[].phase = arg(ch0 . conj(ch1)) of the moving echo.',
+    note: 'channels[i] is mic channel i, complex baseband (re, im) at carrierHz. levels[].phase = arg(ch0 . conj(ch1)) of the moving echo. '
+      + 'range, when present, is the chirp pipeline recorded over the same seconds, as in a Range file.',
     channels, frames: t.frames, breathing: t.breaths, levels: t.levels,
+    range: t.range ? rangeBody(s, t.range) : null,
   };
   download(s, body, 5);
 }
 
 function syncTrace(s) {
   const t = s?.trace;
-  const on = view === 'running' && !DEMO && !!s && ['doppler', 'breathing', 'range'].includes(s.mode);
+  const on = view === 'running' && !DEMO && !!s && ['doppler', 'breathing', 'range', 'all'].includes(s.mode);
   $('trace').hidden = !on;
   const counting = on && t?.state === 'countdown';
   $('count').hidden = !counting;
@@ -608,11 +623,9 @@ function spawnDoppler(hits, strip) {
 }
 
 // The room list changes with the page's own steady-echo list; positions are fixed for an arc's life.
-// the note's height keeps the stage's foot (the `laptop` label) 16 px clear of it; it only changes with the mode and the window
-const noteHeight = () => ($('note').hidden ? 0 : $('note').offsetHeight);
 function stageNow(name = mode()) {
   const c = $('cloud');
-  return name === 'all' ? allLayout(c.clientWidth, c.clientHeight, noteHeight()).hero : stageLayout(c.clientWidth, c.clientHeight, view === 'running', noteHeight());
+  return name === 'all' ? allLayout(c.clientWidth, c.clientHeight).hero : stageLayout(c.clientWidth, c.clientHeight, view === 'running');
 }
 
 function syncArcs(s) {
@@ -622,6 +635,7 @@ function syncArcs(s) {
   const lay = stageNow(s.mode), factor = spacingFactor(echoes, lay), now = performance.now();
   arcs = reconcileArcs(arcs, echoes, now, (e) => arcDots(e, lay, Math.random, gauss, factor)
     .slice(0, Math.max(0, ARC_POOL - arcs.reduce((t, a) => t + a.dots.length, 0))));
+  syncLabels(echoes, now);
 }
 
 // Fixed per sample, so the strand does not boil on each redraw.
@@ -656,8 +670,8 @@ function drawStage(lay) {
   paint(o.x, o.y, 3, 1);
 }
 
-function drawArcs(now, lay, step) {
-  const still = calm.matches, tags = [];
+function drawArcs(now, lay) {
+  const still = calm.matches;
   arcs = arcs.filter((a) => a.gone === null || now - a.gone <= 900);
   for (const a of arcs) {
     const fade = arcFade(a, now, still);
@@ -667,23 +681,45 @@ function drawArcs(now, lay, step) {
       const r = Math.max(0, a.range + d.dr), p = place(r, d.u * fanLimit(lay, r), lay);
       paint(p.x, p.y, DOT_MIN, (still ? peak : Math.max(ARC_FLOOR, peak * arcFlicker(d, now / 1000))) * fade);
     }
-    if (a.gone === null) {
-      const lim = fanLimit(lay, a.range), end = place(a.range, lim, lay);
-      tags.push({ end, lim, r: a.range, excessDb: a.excessDb, text: metresText(a.range, step) });
-    }
   }
-  g.globalAlpha = 1;
-  g.font = `13px ${MONO}`;
-  g.fillStyle = '#a6a6a6';
-  g.textAlign = 'center';
-  // 16 px outside the arc's end along the line out from the laptop (the box's near edge), or below the end when the screen has no room
-  const out = tags.map((t) => {
-    const half = g.measureText(t.text).width / 2, ux = Math.sin(t.lim), uy = -Math.cos(t.lim);
-    // no room outside on a phone: below the arc's end, which nothing else reaches
-    if (t.end.x + ux * 16 + 2 * half > lay.w - 8) return { ...t, x: clamp(t.end.x, 8 + half, lay.w - 8 - half), y: t.end.y + 16 + 10 };
-    return { ...t, x: t.end.x + ux * (16 + half), y: t.end.y + uy * (16 + 7) + 4 };
-  });
-  for (const t of pickLabels(out, 18)) g.fillText(t.text, t.x, t.y);
+  drawLabels(now, lay, still);
+}
+
+// A word in dots above the middle of each steady echo's arc. Each arc carries its words: a new one (WALL after OBJECT, say) only
+// begins once the old one has faded, so two words never share a place.
+function drawLabels(now, lay, still) {
+  const shown = [];
+  for (const a of arcs) {
+    a.labels = (a.labels ?? []).filter((l) => l.gone === null || now - l.gone <= 900);
+    if (a.gone !== null) for (const l of a.labels) l.gone ??= now;
+    for (const l of a.labels) if (l.gone === null || now - l.gone <= 900) shown.push({ key: l, text: l.text, range: a.range, arc: a });
+  }
+  const boxes = layoutLabels(shown.filter((x) => now >= x.key.born), lay), live = [];
+  for (const b of boxes) {
+    const l = b.key, x0 = b.x + DOT_MIN, y0 = b.y + DOT_MIN;
+    for (const d of l.dots) {
+      const fade = labelFade(l, d, now, still);
+      if (fade > 0) paint(x0 + d.col * LABEL_PITCH, y0 + d.row * LABEL_PITCH, DOT_MIN, labelAlpha(d, now, fade, still));
+    }
+    if (l.gone === null) live.push([l.text, Math.round(b.x), Math.round(b.y), Math.round(b.w), Math.round(b.h)]);
+  }
+  // for the browser checks: the words on screen and where
+  document.body.dataset.labels = JSON.stringify(live);
+}
+
+// Called with each new echo list: gives every live arc the word its echo has earned.
+function syncLabels(echoes, now) {
+  const words = labelTexts(echoes);
+  for (const a of arcs) {
+    a.labels ??= [];
+    const i = a.gone === null ? echoes.findIndex((q) => (a.id === undefined ? Math.abs(q.range - a.range) <= 0.06 : q.id === a.id)) : -1;
+    if (i < 0) continue;
+    const text = words.get(echoes[i].id ?? i), cur = a.labels.find((l) => l.gone === null);
+    if (cur?.text === text) continue;
+    // the old word fades first (up to 700 ms), then the new one forms
+    if (cur) cur.gone = now;
+    a.labels.push({ text, dots: labelDots(text, Math.random), born: now + (cur ? 800 : 0), gone: null });
+  }
 }
 
 const REACH = 1.45; // metres
@@ -783,7 +819,7 @@ const dopplerHead = (p, s, now) => {
 const breathHead = (p, s) => head(p, 'Breaths per minute', strand && !s.toneLost ? strand.bpm.toFixed(0) : undefined);
 
 function updateReadouts(s, now, name) {
-  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp === 'none' ? 'none' : s.room === null ? 'lost' : 'ok', step, blindM: s.blindM }));
+  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp === 'none' ? 'none' : s.room === null ? 'lost' : 'ok', step }));
   if (name === 'range') { rangeHead(s, now, 0.05); room(0.05); }
   else if (name === 'doppler') { dopplerHead('r', s, now); room(0.1); }
   else if (name === 'breathing') breathHead('r', s);
@@ -816,7 +852,6 @@ function placeDom(all) {
   for (const [id, panel] of [['d-state', all?.doppler], ['b-state', all?.breathing]]) {
     $(id).style.top = panel ? `${panel.state.y - panel.y}px` : '';
   }
-  at('note', all?.note && { x: all.note.x - Math.min(all.note.w, 880) / 2, y: 0, w: Math.min(all.note.w, 880) }, { transform: 'none', top: 'auto' });
   at('status', all?.status && { x: all.status.x, y: 0, w: all.status.w }, { top: 'auto', bottom: '16px', 'max-width': 'none' });
 }
 
@@ -836,21 +871,21 @@ function draw(now) {
 
   const name = mode(), running = view === 'running', s = session;
   document.body.dataset.mode = name;
-  const all = name === 'all' ? allLayout(width, height, noteHeight()) : null;
+  const all = name === 'all' ? allLayout(width, height) : null;
   const wide = width > 600;
   if (name === 'breathing') {
     // the single breathing screen is the design's: no arcs, the strand across the stage
     const top = wide ? 160 : 150, bottom = wide ? 96 : running ? 176 : 104;
     if (running) drawStrand(now, 24, width - 48, top, height - top - bottom);
   } else {
-    const lay = all ? all.hero : stageLayout(width, height, running, noteHeight());
+    const lay = all ? all.hero : stageLayout(width, height, running);
     drawStage(lay);
     if (running) {
       if (all?.hairline) {
         g.fillStyle = 'rgba(255,255,255,.15)';
         g.fillRect(all.hairline.x, all.hairline.y0, 1, all.hairline.y1 - all.hairline.y0);
       }
-      drawArcs(now, lay, name === 'range' ? 0.05 : 0.1);
+      drawArcs(now, lay);
       drawDots(now, lay);
       if (all) {
         drawStrip(now, all.doppler.strip, wide ? all.doppler.strip.h : 44, s);
@@ -864,11 +899,11 @@ function draw(now) {
   // sections that exist only in All, and the room line that exists only where there is a stage
   $('p-doppler').hidden = $('p-breathing').hidden = !(running && all);
   $('room').hidden = !running || name === 'breathing';
+  if (!running || name === 'breathing') document.body.dataset.labels = '[]';
   $('r-state').hidden = !(running && all);
   placeDom(all);
   if (!running) return;
   updateReadouts(s, now, name);
-  setText('note', noteText(name, { guard: DOPPLER.guardHz * C / (2 * (s.fc ?? 19000)), chirp: s.chirp }));
 }
 
 $('tag').hidden = !DEMO;

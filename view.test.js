@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   stageLayout, allLayout, fanLimit, arcSpacing, arcAlpha, arcFlicker, arcFade, arcDots, spacingFactor,
-  reconcileArcs, pickLabels, metresText, roomLine, noteText, stripX, deskBottom, noEchoLabel, ARC_FLOOR, DOT_MIN,
+  reconcileArcs, metresText, roomLine, stripX, DESK_BOTTOM, noEchoLabel, ARC_FLOOR, DOT_MIN,
+  labelTexts, labelSize, labelDots, labelFade, labelAlpha, layoutLabels, LABEL_PITCH,
 } from './view.js';
 
 const deg = (r) => r * 180 / Math.PI;
@@ -18,12 +19,10 @@ test('stage: fixed 3 m, sizes from the layout', () => {
   assert.equal(stageLayout(1440, 900, false).o.y, stageLayout(1440, 900, true).o.y);
 });
 
-test('the foot of a wide stage keeps 16 px between the laptop label and the note', () => {
-  assert.equal(deskBottom(0), 96);
-  assert.equal(deskBottom(44), 96);
-  assert.equal(deskBottom(66), 116);
-  assert.equal(stageLayout(1440, 900, true, 88).o.y, 900 - 138);
-  assert.equal(allLayout(1100, 800, 88).hero.o.y, 800 - 138);
+test('the foot of a wide stage is 96 px up whatever the screen says: there is no note under it', () => {
+  assert.equal(DESK_BOTTOM, 96);
+  assert.equal(stageLayout(1440, 900, true).o.y, 900 - 96);
+  assert.equal(allLayout(1100, 800).hero.o.y, 800 - 96);
 });
 
 test('fan: 70 degrees, or the screen edge when that is narrower', () => {
@@ -135,14 +134,22 @@ test('arcs follow the echo list: held, faded out, replaced when it moves more th
   assert.deepEqual(reconcileArcs(arcs, [], 2300, build), []);
 });
 
-test('labels: rounded, and the stronger of two close ones wins', () => {
+test('distances are rounded to the step', () => {
   assert.equal(metresText(2.3512, 0.05), '2.35 m');
   assert.equal(metresText(2.3512, 0.1), '2.4 m');
   assert.equal(metresText(0.8, 0.05), '0.80 m');
-  const kept = pickLabels([
-    { x: 100, y: 100, excessDb: 10, text: 'a' }, { x: 100, y: 110, excessDb: 30, text: 'b' }, { x: 100, y: 140, excessDb: 5, text: 'c' },
-  ], 18);
-  assert.deepEqual(kept.map((k) => k.text).sort(), ['b', 'c']);
+});
+
+test('a track keeps its arc by id as its range settles; an echo without an id still matches by position', () => {
+  const build = () => [];
+  let arcs = reconcileArcs([], [{ id: 7, range: 2.8, excessDb: 20 }], 0, build);
+  arcs = reconcileArcs(arcs, [{ id: 7, range: 2.9, excessDb: 22 }], 100, build);
+  assert.equal(arcs.length, 1);
+  assert.equal(arcs[0].gone, null);
+  assert.equal(arcs[0].excessDb, 22);
+  arcs = reconcileArcs(arcs, [{ id: 8, range: 2.9, excessDb: 22 }], 200, build);
+  assert.equal(arcs.length, 2, 'another track at the same place is another arc');
+  assert.equal(arcs[0].gone, 200);
 });
 
 test('the range readout does not say NO ECHO next to a drawn steady echo', () => {
@@ -160,24 +167,87 @@ test('ROOM line: the layout wording', () => {
   assert.equal(roomLine({ ...live, step: 0.1, room: [{ range: 0.86, excessDb: 9 }, { range: 2.36, excessDb: 9 }] }), 'ROOM 2 steady echoes, 0.9 to 2.4 m');
   assert.equal(roomLine({ ...live, room: [{ range: 1, excessDb: 9 }, { range: 3.4, excessDb: 9 }] }), 'ROOM 1 steady echo at 1.00 m, 1 beyond 3 m not drawn');
   assert.equal(roomLine({ ...live, room: [{ range: 3.4, excessDb: 9 }] }), 'ROOM no steady echo, 1 beyond 3 m not drawn');
-  assert.equal(roomLine({ ...live, blindM: 0.1, room: [] }), 'ROOM no steady echo', 'inside the nearest range there is nothing to say');
-  assert.equal(roomLine({ ...live, blindM: 1.0254, room: [] }), 'ROOM no steady echo, closer than 1.05 m not measured');
-  assert.equal(roomLine({ ...live, blindM: 0.443, step: 0.1, room: [{ range: 1.3, excessDb: 9 }, { range: 3.4, excessDb: 9 }] }), 'ROOM 1 steady echo at 1.3 m, 1 beyond 3 m not drawn, closer than 0.5 m not measured');
-  assert.equal(roomLine({ ...live, blindM: 1.0254, status: 'calibrating', room: [] }), 'ROOM learning');
-
+  assert.equal(roomLine({ ...live, status: 'calibrating', room: [] }), 'ROOM learning');
   assert.equal(roomLine({ ...live, status: 'locking', room: [] }), 'ROOM learning');
   assert.equal(roomLine({ ...live, room: null, chirp: 'lost' }), "ROOM the mic can't pick out the chirp");
   assert.equal(roomLine({ ...live, room: [], chirp: 'none' }), 'ROOM no chirps: the tone is too low to leave room for them');
 });
 
-test('notes: the the layout sentences', () => {
-  assert.equal(noteText('range'), 'Only distance is measured, never direction. An arc is something solid at that distance, direction unknown: not a wall shape, a corner or a floor plan. The sideways spread of the dots is decoration.');
-  assert.equal(noteText('doppler', { guard: 0.108 }), 'Speed, toward or away, comes from the tone. Where the moving dots sit is decoration. The arcs come from separate chirps: each is something solid at that distance, direction unknown, not a wall shape. Slower than about 0.1 m/s does not show.');
-  assert.equal(noteText('doppler', { guard: 0.108, chirp: 'none' }), 'Only speed, toward or away, is measured. Where the dots sit is decoration. Slower than about 0.1 m/s does not show.');
-  assert.equal(noteText('all'), 'Measured: distance, speed toward or away, chest movement. Never direction or shape: an arc is something solid at that distance, direction unknown. Where dots scatter is decoration. Range is coarser here than in Range mode, because the chirp shares the band with the tone.');
-  assert.equal(noteText('breathing'), 'Chest movement over the last 30 seconds, not to scale. The scatter round the line is decoration.');
+test('ROOM line says nothing about how near the room is not measured, and the page carries no notes or warnings', async () => {
+  const room = roomLine({ status: 'live', chirp: 'ok', step: 0.1, room: [], blindM: 1.0 });
+  assert.equal(room, 'ROOM no steady echo');
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
+  assert.ok(!/id="note"|id="panel-warn"/.test(html));
+  const view = await import('./view.js');
+  assert.equal(view.noteText, undefined);
 });
 
+const echo = (id, range, heldS = 60) => ({ id, range, heldS, excessDb: 12 });
+
+test('labels: WALL for the farthest steady echo beyond 1.5 m that has held 10 s; every other one is an OBJECT', () => {
+  const t = (list) => Object.fromEntries(labelTexts(list));
+  assert.deepEqual(t([echo(1, 2.8)]), { 1: 'WALL' });
+  assert.deepEqual(t([echo(1, 2.8), echo(2, 1.2), echo(3, 0.6)]), { 1: 'WALL', 2: 'OBJECT', 3: 'OBJECT' });
+  assert.deepEqual(t([echo(1, 2.8, 9.9)]), { 1: 'OBJECT' }, 'not held 10 s yet');
+  assert.deepEqual(t([echo(1, 1.5)]), { 1: 'OBJECT' }, 'must be beyond 1.5 m');
+  assert.deepEqual(t([echo(1, 1.6, 10)]), { 1: 'WALL' });
+  assert.deepEqual(t([echo(1, 2.8, 5), echo(2, 2.0)]), { 1: 'OBJECT', 2: 'OBJECT' }, 'a far new echo is not the wall, and the nearer one is not the farthest');
+  assert.deepEqual(t([]), {});
+});
+
+test('labels: dots from a 5 by 7 grid per letter, in a box that fits the word', () => {
+  const rand = () => 0.5;
+  for (const text of ['WALL', 'OBJECT']) {
+    const dots = labelDots(text, rand), { w, h } = labelSize(text);
+    assert.ok(dots.length > 30 && dots.length < 140, `${text} ${dots.length}`);
+    assert.ok(dots.every((d) => d.col >= 0 && d.col <= text.length * 6 - 2 && d.row >= 0 && d.row <= 6 && d.T >= 3 && d.T <= 7));
+    assert.equal(w, (text.length * 6 - 2) * LABEL_PITCH + 2 * DOT_MIN);
+    assert.equal(h, 6 * LABEL_PITCH + 2 * DOT_MIN);
+    assert.equal(new Set(dots.map((d) => `${d.col},${d.row}`)).size, dots.length, 'no two dots on one place');
+  }
+  // the W has its two verticals and a middle stroke; the L is a vertical and a foot
+  const w = labelDots('W', rand);
+  assert.ok(w.some((d) => d.col === 0 && d.row === 0) && w.some((d) => d.col === 4 && d.row === 0) && w.some((d) => d.col === 2 && d.row === 5));
+  assert.ok(!labelDots('L', rand).some((d) => d.col === 4 && d.row < 6));
+});
+
+test('labels: fade in and out dot by dot, never under .45 and never over 1 while shown', () => {
+  const label = { born: 1000, gone: null }, d = { T: 3, p1: 0, p2: 0, delay: 200 };
+  assert.equal(labelFade(label, d, 1000, false), 0);
+  assert.equal(labelFade(label, d, 1200, false), 0, 'this dot waits its delay');
+  assert.equal(labelFade(label, d, 1350, false), 0.5);
+  assert.equal(labelFade(label, d, 3000, false), 1);
+  assert.equal(labelFade({ born: 0, gone: 5000 }, d, 5200, false), 1);
+  assert.equal(labelFade({ born: 0, gone: 5000 }, d, 5500, false), 0);
+  assert.equal(labelFade(label, d, 1075, true), 0.5, 'reduced motion: plain 150 ms');
+  for (let t = 0; t < 30; t += 0.05) {
+    const a = labelAlpha(d, t * 1000, 1, false);
+    assert.ok(a >= ARC_FLOOR - 1e-9 && a <= 1);
+  }
+  assert.equal(labelAlpha(d, 0, 0.5, false) <= 0.5, true);
+});
+
+test('labels: centred above the middle of the arc, kept apart, off the ruler and inside the stage', () => {
+  const overlap = (a, b) => !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
+  const word = (key, range, text = 'OBJECT') => ({ key, text, range });
+  for (const lay of [stageLayout(1440, 900, true), allLayout(1440, 900).hero, stageLayout(390, 844, true), allLayout(390, 844).hero, stageLayout(360, 640, true)]) {
+    const one = layoutLabels([word(1, 1.0)], lay)[0];
+    assert.equal(one.x + one.w / 2, lay.o.x, 'centred on the axis');
+    assert.ok(one.y + one.h < lay.o.y - lay.S * 1.0, 'above the arc');
+    // seven steady echoes 12 cm apart, all in a row: no two boxes meet, nothing leaves the stage or touches the ruler's labels
+    const many = layoutLabels([0.5, 0.62, 0.74, 0.86, 0.98, 1.1, 1.22, 2.8].map((r, i) => word(i, r, i === 7 ? 'WALL' : 'OBJECT')), lay);
+    for (let i = 0; i < many.length; i++) {
+      const b = many[i];
+      assert.ok(b.y >= lay.top && b.y + b.h <= lay.o.y && b.x >= lay.left + 64 && b.x + b.w <= lay.w - 8, `${lay.w}: ${JSON.stringify(b)}`);
+      for (let j = i + 1; j < many.length; j++) assert.ok(!overlap(many[i], many[j]), `${lay.w}: ${many[i].text} and ${many[j].text}`);
+    }
+    assert.ok(many.length >= 1);
+  }
+  // no room above a far arc on a phone's All view: the word goes just inside the arc
+  const lay = allLayout(390, 844).hero, far = layoutLabels([word(1, 2.9, 'WALL')], lay)[0];
+  assert.ok(far && far.y >= lay.top && far.y > lay.o.y - lay.S * 2.9);
+});
 test('velocity strip: zero in the middle, away left, toward right, clamped to the pipeline limit', () => {
   const strip = { x: 976, w: 440 };
   assert.equal(stripX(0, 2, strip), 1196);

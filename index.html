@@ -49,11 +49,13 @@
   body[data-mode=all] #r-value { font-size: 56px; }
   body[data-mode=all] #diag { display: none; }
 
-  #note { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); width: min(100ch, 100vw - 32px); text-align: center; }
   #status { position: fixed; left: 24px; bottom: 16px; max-width: 30ch; }
   #diag { position: fixed; right: 40px; bottom: 32px; max-width: 28ch; text-align: right; font: 13px/1.45 var(--mono); color: var(--grey); }
   #trace { position: fixed; top: 72px; right: 24px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 44ch; text-align: right; font: 13px/1.45 var(--mono); color: var(--grey); }
   #trace div { display: flex; gap: 8px; }
+  /* All: the right of the screen belongs to the Doppler and breathing panels, so the recorder sits at the bottom left (wide) or under the breathing panel (narrow) */
+  @media (min-width: 1000px) { body[data-mode=all] #trace { top: auto; bottom: 16px; left: 24px; right: auto; align-items: flex-start; text-align: left; } }
+  @media (max-width: 999px) { body[data-mode=all] #trace { top: 652px; left: 16px; right: 16px; max-width: none; align-items: center; text-align: center; } }
   #count { position: fixed; inset: 0; display: grid; place-items: center; margin: 0; font: 700 40vmin/1 var(--mono); color: #fff; pointer-events: none; }
   #count[hidden] { display: none; }
   #tag { position: fixed; top: 6px; left: 50%; transform: translateX(-50%); white-space: nowrap; font: 12px/1 var(--mono); letter-spacing: .08em; background: #000; border: 1px solid #fff; padding: 5px 10px; }
@@ -61,7 +63,7 @@
 
   .quiet, body[data-view=running] #panel, body[data-view=testing] #status, body[data-view=failed] #status { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-  /* between phone and full width there is no room for the status beside the note */
+  /* between phone and full width the status goes to the top, clear of the dock */
   @media (min-width: 601px) and (max-width: 1200px) {
     #status { top: 72px; bottom: auto; max-width: 28ch; }
   }
@@ -84,10 +86,9 @@
     body[data-mode=all] #p-range #readout { justify-content: center; gap: 12px; }
     #panel h1 { font-size: 24px; }
     #bottom { display: flex; flex-direction: column; gap: 6px; position: fixed; left: 16px; right: 16px; bottom: max(8px, env(safe-area-inset-bottom)); font-size: 13px; line-height: 1.35; text-align: center; }
-    #note, #status, fieldset { position: static; transform: none; width: auto; max-width: none; }
-    #note { order: 1; }
-    #status { order: 2; }
-    fieldset { order: 3; }
+    #status, fieldset { position: static; transform: none; width: auto; max-width: none; }
+    #status { order: 1; }
+    fieldset { order: 2; }
     fieldset { display: flex; }
     fieldset label { flex: 1; min-width: 0; padding: 0 4px; font-size: 13px; }
     #diag { display: none; }
@@ -104,7 +105,6 @@
 <main id="panel">
   <h1>Sonar from a laptop's own speakers and mic</h1>
   <p id="panel-text">Press Start. The laptop plays a high tone through its speakers and listens with its mic. Audio stays on this computer.</p>
-  <p id="panel-warn">Some young people and pets can hear the tone. Keep the volume moderate.</p>
   <div id="progress" hidden></div>
   <button id="start">Start</button>
 </main>
@@ -136,7 +136,6 @@
     <label><input type="radio" name="mode" value="breathing">Breathing</label>
     <label><input type="radio" name="mode" value="all">All</label>
   </fieldset>
-  <p id="note" hidden></p>
   <p id="status" role="status"></p>
 </div>
 <p id="diag"></p>
