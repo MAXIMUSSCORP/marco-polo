@@ -5,8 +5,8 @@ import {
 import { simulate } from './demo.js';
 import {
   ARC_POOL, STAGE_M, allLayout, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit,
-  ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, LABEL_PITCH, labelAlpha, labelDots, labelFade, labelTexts, layoutLabels,
-  noEchoLabel, reconcileArcs, roomLine, roundTo, spacingFactor, stageLayout, stripX,
+  ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, LABEL_PITCH, labelAlpha, labelDots, labelFade, layoutLabels,
+  noEchoLabel, reconcileArcs, wallEcho, roomLine, roundTo, spacingFactor, stageLayout, stripX,
 } from './view.js';
 
 const LEVEL = 0.2;
@@ -629,13 +629,14 @@ function stageNow(name = mode()) {
 }
 
 function syncArcs(s) {
-  const echoes = s.room ?? [];
+  const echoes = s.room ?? [], wall = wallEcho(echoes), drawn = wall ? [wall] : [];
   document.body.dataset.room = JSON.stringify(echoes.map((e) => [Math.round(e.range * 100) / 100, Math.round(e.excessDb)]));
+  document.body.dataset.wall = wall ? JSON.stringify([Math.round(wall.range * 100) / 100, Math.round(wall.excessDb)]) : '';
   if (s.mode === 'breathing') return;
-  const lay = stageNow(s.mode), factor = spacingFactor(echoes, lay), now = performance.now();
-  arcs = reconcileArcs(arcs, echoes, now, (e) => arcDots(e, lay, Math.random, gauss, factor)
+  const lay = stageNow(s.mode), factor = spacingFactor(drawn, lay), now = performance.now();
+  arcs = reconcileArcs(arcs, drawn, now, (e) => arcDots(e, lay, Math.random, gauss, factor)
     .slice(0, Math.max(0, ARC_POOL - arcs.reduce((t, a) => t + a.dots.length, 0))));
-  syncLabels(echoes, now);
+  syncLabels(now);
 }
 
 // Fixed per sample, so the strand does not boil on each redraw.
@@ -685,8 +686,7 @@ function drawArcs(now, lay) {
   drawLabels(now, lay, still);
 }
 
-// A word in dots above the middle of each steady echo's arc. Each arc carries its words: a new one (WALL after OBJECT, say) only
-// begins once the old one has faded, so two words never share a place.
+// The word WALL in dots above the middle of the wall's arc; it fades out with the arc.
 function drawLabels(now, lay, still) {
   const shown = [];
   for (const a of arcs) {
@@ -707,18 +707,11 @@ function drawLabels(now, lay, still) {
   document.body.dataset.labels = JSON.stringify(live);
 }
 
-// Called with each new echo list: gives every live arc the word its echo has earned.
-function syncLabels(echoes, now) {
-  const words = labelTexts(echoes);
+// Called with each new echo list: the wall's arc, and only it, carries the word WALL, forming with the arc.
+function syncLabels(now) {
   for (const a of arcs) {
     a.labels ??= [];
-    const i = a.gone === null ? echoes.findIndex((q) => (a.id === undefined ? Math.abs(q.range - a.range) <= 0.06 : q.id === a.id)) : -1;
-    if (i < 0) continue;
-    const text = words.get(echoes[i].id ?? i), cur = a.labels.find((l) => l.gone === null);
-    if (cur?.text === text) continue;
-    // the old word fades first (up to 700 ms), then the new one forms
-    if (cur) cur.gone = now;
-    a.labels.push({ text, dots: labelDots(text, Math.random), born: now + (cur ? 800 : 0), gone: null });
+    if (a.gone === null && !a.labels.some((l) => l.gone === null)) a.labels.push({ text: 'WALL', dots: labelDots('WALL', Math.random), born: now + (arcs.some((x) => x.gone !== null) ? 900 : 0), gone: null }); // a word never forms while the old wall's word is still fading
   }
 }
 

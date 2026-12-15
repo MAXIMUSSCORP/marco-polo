@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   stageLayout, allLayout, fanLimit, arcSpacing, arcAlpha, arcFlicker, arcFade, arcDots, spacingFactor,
   reconcileArcs, metresText, roomLine, stripX, DESK_BOTTOM, noEchoLabel, ARC_FLOOR, DOT_MIN,
-  labelTexts, labelSize, labelDots, labelFade, labelAlpha, layoutLabels, LABEL_PITCH,
+  wallEcho, labelSize, labelDots, labelFade, labelAlpha, layoutLabels, LABEL_PITCH,
 } from './view.js';
 
 const deg = (r) => r * 180 / Math.PI;
@@ -152,21 +152,25 @@ test('a track keeps its arc by id as its range settles; an echo without an id st
   assert.equal(arcs[0].gone, 200);
 });
 
-test('the range readout does not say NO ECHO next to a drawn steady echo', () => {
+const echo = (id, range, heldS = 60) => ({ id, range, heldS, excessDb: 12 });
+
+test('the range readout says NO MOTION only when the wall is drawn, otherwise NO ECHO', () => {
   assert.equal(noEchoLabel([]), 'No echo');
   assert.equal(noEchoLabel(null), 'No echo');
-  assert.equal(noEchoLabel([{ range: 3.4 }]), 'No echo');
-  assert.equal(noEchoLabel([{ range: 1.3 }]), 'No motion');
+  assert.equal(noEchoLabel([echo(1, 3.4)]), 'No echo', 'beyond the stage');
+  assert.equal(noEchoLabel([echo(1, 1.3)]), 'No echo', 'a steady echo that is not drawn');
+  assert.equal(noEchoLabel([echo(1, 2.8, 9)]), 'No echo', 'a wall not confirmed yet');
+  assert.equal(noEchoLabel([echo(1, 2.8)]), 'No motion');
 });
 
-test('ROOM line: the layout wording', () => {
+test('ROOM line: says only the wall, once confirmed', () => {
   const live = { status: 'live', chirp: 'ok', step: 0.05 };
-  assert.equal(roomLine({ ...live, room: [] }), 'ROOM no steady echo');
-  assert.equal(roomLine({ ...live, room: [{ range: 0.85, excessDb: 9 }] }), 'ROOM 1 steady echo at 0.85 m');
-  assert.equal(roomLine({ ...live, room: [{ range: 2.351, excessDb: 9 }, { range: 0.849, excessDb: 9 }, { range: 1.3, excessDb: 9 }] }), 'ROOM 3 steady echoes, 0.85 to 2.35 m');
-  assert.equal(roomLine({ ...live, step: 0.1, room: [{ range: 0.86, excessDb: 9 }, { range: 2.36, excessDb: 9 }] }), 'ROOM 2 steady echoes, 0.9 to 2.4 m');
-  assert.equal(roomLine({ ...live, room: [{ range: 1, excessDb: 9 }, { range: 3.4, excessDb: 9 }] }), 'ROOM 1 steady echo at 1.00 m, 1 beyond 3 m not drawn');
-  assert.equal(roomLine({ ...live, room: [{ range: 3.4, excessDb: 9 }] }), 'ROOM no steady echo, 1 beyond 3 m not drawn');
+  assert.equal(roomLine({ ...live, room: [] }), 'ROOM no wall confirmed');
+  assert.equal(roomLine({ ...live, room: [echo(1, 0.85)] }), 'ROOM no wall confirmed');
+  assert.equal(roomLine({ ...live, room: [echo(1, 2.8, 4)] }), 'ROOM no wall confirmed');
+  assert.equal(roomLine({ ...live, room: [echo(1, 2.351), echo(2, 0.849), echo(3, 1.3)] }), 'ROOM wall at 2.35 m');
+  assert.equal(roomLine({ ...live, step: 0.1, room: [echo(1, 0.86), echo(2, 2.36)] }), 'ROOM wall at 2.4 m');
+  assert.equal(roomLine({ ...live, room: [echo(1, 1), echo(2, 3.4)] }), 'ROOM no wall confirmed');
   assert.equal(roomLine({ ...live, status: 'calibrating', room: [] }), 'ROOM learning');
   assert.equal(roomLine({ ...live, status: 'locking', room: [] }), 'ROOM learning');
   assert.equal(roomLine({ ...live, room: null, chirp: 'lost' }), "ROOM the mic can't pick out the chirp");
@@ -175,7 +179,7 @@ test('ROOM line: the layout wording', () => {
 
 test('ROOM line says nothing about how near the room is not measured, and the page carries no notes or warnings', async () => {
   const room = roomLine({ status: 'live', chirp: 'ok', step: 0.1, room: [], blindM: 1.0 });
-  assert.equal(room, 'ROOM no steady echo');
+  assert.equal(room, 'ROOM no wall confirmed');
   const { readFile } = await import('node:fs/promises');
   const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
   assert.ok(!/id="note"|id="panel-warn"/.test(html));
@@ -183,22 +187,38 @@ test('ROOM line says nothing about how near the room is not measured, and the pa
   assert.equal(view.noteText, undefined);
 });
 
-const echo = (id, range, heldS = 60) => ({ id, range, heldS, excessDb: 12 });
+test('only the wall is drawn: the farthest steady echo beyond 1.5 m that has held 10 s and sits on the stage; no OBJECT exists', () => {
+  assert.equal(wallEcho([echo(1, 2.8)]).id, 1);
+  assert.equal(wallEcho([echo(1, 2.8), echo(2, 1.2), echo(3, 0.6)]).id, 1, 'the others are not drawn');
+  assert.equal(wallEcho([echo(1, 2.8, 9.9)]), null, 'not held 10 s yet');
+  assert.equal(wallEcho([echo(1, 1.5)]), null, 'must be beyond 1.5 m');
+  assert.equal(wallEcho([echo(1, 1.6, 10)]).id, 1);
+  assert.equal(wallEcho([echo(1, 2.8, 5), echo(2, 2.0)]), null, 'a far new echo is not the wall, and the nearer one is not the farthest');
+  assert.equal(wallEcho([echo(1, 3.4), echo(2, 2.0)]), null, 'the farthest is off the stage');
+  assert.equal(wallEcho([]), null);
+  assert.equal(wallEcho(null), null);
+});
 
-test('labels: WALL for the farthest steady echo beyond 1.5 m that has held 10 s; every other one is an OBJECT', () => {
-  const t = (list) => Object.fromEntries(labelTexts(list));
-  assert.deepEqual(t([echo(1, 2.8)]), { 1: 'WALL' });
-  assert.deepEqual(t([echo(1, 2.8), echo(2, 1.2), echo(3, 0.6)]), { 1: 'WALL', 2: 'OBJECT', 3: 'OBJECT' });
-  assert.deepEqual(t([echo(1, 2.8, 9.9)]), { 1: 'OBJECT' }, 'not held 10 s yet');
-  assert.deepEqual(t([echo(1, 1.5)]), { 1: 'OBJECT' }, 'must be beyond 1.5 m');
-  assert.deepEqual(t([echo(1, 1.6, 10)]), { 1: 'WALL' });
-  assert.deepEqual(t([echo(1, 2.8, 5), echo(2, 2.0)]), { 1: 'OBJECT', 2: 'OBJECT' }, 'a far new echo is not the wall, and the nearer one is not the farthest');
-  assert.deepEqual(t([]), {});
+test('the wall is always the farthest: a nearer echo is never shown, never labelled, never turned into the wall later', () => {
+  // t = 12 s: a nearer echo (2.0 m) has held 12 s and is alone: it is the farthest, so it is the wall
+  assert.equal(wallEcho([echo(1, 2.0, 12)]).id, 1);
+  // a farther one (2.8 m) appears and is confirmed (4 s): nothing is shown, not even the nearer one
+  assert.equal(wallEcho([echo(1, 2.0, 16), echo(2, 2.8, 4)]), null);
+  assert.equal(wallEcho([echo(1, 2.0, 25), echo(2, 2.8, 9.9)]), null);
+  // the farther one has held 10 s: it becomes the wall, and only it
+  assert.equal(wallEcho([echo(1, 2.0, 26), echo(2, 2.8, 10)]).id, 2);
+  // a nearer track, however old, is never drawn while the farther one is still to confirm: it is not shown as an object first
+  const seen = [];
+  for (let t = 0; t <= 40; t += 0.5) seen.push(wallEcho([echo(1, 1.8, 30 + t), echo(2, 2.6, t)])?.id ?? null);
+  assert.deepEqual([...new Set(seen)], [null, 2], 'nothing, then the far echo; the near one never');
+  // before the farther echo is confirmed there is no OBJECT word to convert: the only words that exist are WALL
+  assert.equal(labelDots('WALL', () => 0.5).length > 0, true);
+  assert.throws(() => labelDots('OBJECT', () => 0.5));
 });
 
 test('labels: dots from a 5 by 7 grid per letter, in a box that fits the word', () => {
   const rand = () => 0.5;
-  for (const text of ['WALL', 'OBJECT']) {
+  for (const text of ['WALL']) {
     const dots = labelDots(text, rand), { w, h } = labelSize(text);
     assert.ok(dots.length > 30 && dots.length < 140, `${text} ${dots.length}`);
     assert.ok(dots.every((d) => d.col >= 0 && d.col <= text.length * 6 - 2 && d.row >= 0 && d.row <= 6 && d.T >= 3 && d.T <= 7));
@@ -230,13 +250,13 @@ test('labels: fade in and out dot by dot, never under .45 and never over 1 while
 
 test('labels: centred above the middle of the arc, kept apart, off the ruler and inside the stage', () => {
   const overlap = (a, b) => !(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y);
-  const word = (key, range, text = 'OBJECT') => ({ key, text, range });
+  const word = (key, range, text = 'WALL') => ({ key, text, range });
   for (const lay of [stageLayout(1440, 900, true), allLayout(1440, 900).hero, stageLayout(390, 844, true), allLayout(390, 844).hero, stageLayout(360, 640, true)]) {
     const one = layoutLabels([word(1, 1.0)], lay)[0];
     assert.equal(one.x + one.w / 2, lay.o.x, 'centred on the axis');
     assert.ok(one.y + one.h < lay.o.y - lay.S * 1.0, 'above the arc');
     // seven steady echoes 12 cm apart, all in a row: no two boxes meet, nothing leaves the stage or touches the ruler's labels
-    const many = layoutLabels([0.5, 0.62, 0.74, 0.86, 0.98, 1.1, 1.22, 2.8].map((r, i) => word(i, r, i === 7 ? 'WALL' : 'OBJECT')), lay);
+    const many = layoutLabels([0.5, 0.62, 0.74, 0.86, 0.98, 1.1, 1.22, 2.8].map((r, i) => word(i, r, 'WALL')), lay);
     for (let i = 0; i < many.length; i++) {
       const b = many[i];
       assert.ok(b.y >= lay.top && b.y + b.h <= lay.o.y && b.x >= lay.left + 64 && b.x + b.w <= lay.w - 8, `${lay.w}: ${JSON.stringify(b)}`);

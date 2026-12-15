@@ -97,27 +97,21 @@ export function reconcileArcs(arcs, echoes, now, build) {
   return next;
 }
 
-// ---- Dot-letter labels: WALL / OBJECT written in dots above the middle of an arc. ----
-// 5 columns by 7 rows per letter; only the letters the two words need.
+// ---- Dot-letter labels: WALL written in dots above the middle of an arc. ----
+// 5 columns by 7 rows per letter; only the letters WALL needs.
 const GLYPHS = {
   W: ['10001', '10001', '10001', '10101', '10101', '10101', '01010'],
   A: ['01110', '10001', '10001', '11111', '10001', '10001', '10001'],
   L: ['10000', '10000', '10000', '10000', '10000', '10000', '11111'],
-  O: ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
-  B: ['11110', '10001', '10001', '11110', '10001', '10001', '11110'],
-  J: ['00111', '00010', '00010', '00010', '00010', '10010', '01100'],
-  E: ['11111', '10000', '10000', '11110', '10000', '10000', '11111'],
-  C: ['01110', '10001', '10000', '10000', '10000', '10001', '01110'],
-  T: ['11111', '00100', '00100', '00100', '00100', '00100', '00100'],
 };
 export const LABEL_PITCH = 5, LABEL_ALPHA = 0.8;
 export const WALL_MIN_M = 1.5, WALL_HOLD_S = 10;
 
-// The word for each steady echo, by its track id (or its position in the list when it has none). WALL goes to the farthest one only,
-// if it is beyond 1.5 m and has held for 10 s; it is a guess from distance and steadiness. Every other steady echo is an OBJECT.
-export function labelTexts(echoes) {
-  const far = echoes.reduce((a, b) => (!a || b.range > a.range ? b : a), null);
-  return new Map(echoes.map((e, i) => [e.id ?? i, e === far && e.range > WALL_MIN_M && e.heldS >= WALL_HOLD_S ? 'WALL' : 'OBJECT']));
+// The wall is the only steady echo the screen draws: the farthest track, if it is beyond 1.5 m, has held 10 s and sits on the stage.
+// It is a guess from distance and steadiness. Every other track is only recorded (objects were dropped on purpose).
+export function wallEcho(echoes) {
+  const far = (echoes ?? []).reduce((a, b) => (!a || b.range > a.range ? b : a), null);
+  return far && far.range > WALL_MIN_M && far.range <= STAGE_M && far.heldS >= WALL_HOLD_S ? far : null;
 }
 
 export const labelSize = (text) => ({ w: (text.length * 6 - 2) * LABEL_PITCH + 2 * DOT_MIN, h: 6 * LABEL_PITCH + 2 * DOT_MIN });
@@ -167,15 +161,12 @@ export function roomLine({ room, status, chirp, step }) {
   if (chirp === 'none') return 'ROOM no chirps: the tone is too low to leave room for them';
   if (chirp === 'lost' || room === null) return "ROOM the mic can't pick out the chirp";
   if (status !== 'live') return 'ROOM learning';
-  const shown = room.filter((e) => e.range <= STAGE_M).map((e) => e.range).sort((a, b) => a - b);
-  const beyond = room.length - shown.length, tail = beyond ? `, ${beyond} beyond 3 m not drawn` : '';
-  if (!shown.length) return `ROOM no steady echo${tail}`;
-  if (shown.length === 1) return `ROOM 1 steady echo at ${metresText(shown[0], step)}${tail}`;
-  return `ROOM ${shown.length} steady echoes, ${digits(shown[0], step)} to ${metresText(shown.at(-1), step)}${tail}`;
+  const wall = wallEcho(room);
+  return wall ? `ROOM wall at ${metresText(wall.range, step)}` : 'ROOM no wall confirmed';
 }
 
-// The range readout's empty word. "No echo" would contradict a steady echo that is drawn: it only means nothing moves.
-export const noEchoLabel = (room) => (room?.some((e) => e.range <= STAGE_M) ? 'No motion' : 'No echo');
+// The range readout's empty word. "No echo" would contradict the wall when it is drawn: it only means nothing moves.
+export const noEchoLabel = (room) => (wallEcho(room) ? 'No motion' : 'No echo');
 
 // Doppler strip scale: a hand's speed reads as a clear sideways step, faster ones sit at the end.
 export const STRIP_MAX_MS = 1.2;
