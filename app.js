@@ -10,7 +10,12 @@ const SWEEP = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 const DIRECT_PATH_M = 0;
 
 // The simulated signal runs only when the address asks for it, never as a stand-in for a mic that failed.
-const DEMO = new URLSearchParams(location.search).has('demo');
+const PARAMS = new URLSearchParams(location.search);
+const DEMO = PARAMS.has('demo');
+// ?f=19000 forces the tone on hardware where the sweep picks badly. It still has to pass the self-test.
+const asked = Number(PARAMS.get('f'));
+const FORCED = asked >= 18000 && asked <= 20500 ? asked : null;
+const TONES = FORCED ? [FORCED] : SWEEP;
 const IDLE_TEXT = DEMO
   ? 'This page shows a simulated signal. Press Start: the mic is not used and nothing is played.'
   : 'Press Start. The laptop plays a high tone through its speakers and listens with its mic. Audio stays on this computer.';
@@ -135,14 +140,15 @@ async function start() {
     say(`Self-test: stay quiet for a few seconds.${s.warning}`);
     await record(s, Math.round(0.3 * fs));
     if (session !== s) return;
-    const recording = record(s, Math.round((1 + SWEEP.length * 0.5 + 0.8) * fs));
-    SWEEP.forEach((f, i) => {
+    const recording = record(s, Math.round((1 + TONES.length * 0.5 + 0.8) * fs));
+    $('progress').style.animationDuration = `${0.3 + 1 + TONES.length * 0.5 + 0.8}s`;
+    TONES.forEach((f, i) => {
       const osc = new OscillatorNode(s.ctx, { frequency: f });
       play(s, osc, s.ctx.currentTime + 1.2 + i * 0.5, 0.4);
     });
     const data = await recording;
     if (session !== s) return;
-    const result = pickCarrier(data, fs, SWEEP, fs);
+    const result = pickCarrier(data, fs, TONES, fs, FORCED ?? undefined);
     const snr = Math.round(result.snrDb);
     if (!result.ok) {
       return fail(`The mic can't hear the tone (${snr} dB over the noise, ${MIN_SNR_DB} needed). `
@@ -332,7 +338,7 @@ function onRange(s, x) {
 
 // ---- The screen. A dot exists only because dsp.js returned a hit; the breathing strand only because it returned a wave. ----
 
-const POOL = 600;
+const POOL = 1200;
 const TAU = 2 * Math.PI;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 let dots = [];
@@ -351,10 +357,9 @@ const twinkle = () => ({ period: 1.3 + 1.8 * Math.random(), phase: TAU * Math.ra
 
 function spawn(dot) {
   if (dots.length >= POOL) return;
-  const bright = Math.random() < 0.06;
   dots.push({
-    born: performance.now(), bright,
-    size: bright ? 3 : 0.8 + 1.4 * Math.random() ** 2,
+    born: performance.now(),
+    size: 0.5 + 0.9 * Math.random() ** 2,
     color: '#fff', velocity: 0, fadeIn: 180, hold: 400 + 800 * Math.random(), fadeOut: 900,
     ...twinkle(), ...dot,
   });
@@ -366,9 +371,9 @@ const strength = (excessDb) => clamp(0.25 + excessDb / 30, 0.25, 1);
 function spawnRange(hits) {
   last = { t: performance.now(), range: hits[0].range };
   for (const h of hits.slice(0, 3)) {
-    for (let j = clamp(Math.round(h.excessDb / 3), 1, 10); j > 0; j--) {
+    for (let j = clamp(Math.round(h.excessDb), 2, 24); j > 0; j--) {
       spawn({
-        r: clamp(h.range + 0.03 * gauss(), RANGE.min, RANGE.max),
+        r: clamp(h.range + 0.06 * gauss(), RANGE.min, RANGE.max),
         angle: clamp(degrees(14) * gauss(), -degrees(35), degrees(35)),
         alpha: strength(h.excessDb),
       });
@@ -395,32 +400,32 @@ function spawnDoppler(hits) {
 }
 
 // Fixed per sample, so the strand does not boil on each redraw.
-const STRAND = Array.from({ length: 600 }, () => [0, 1, 2, 3].map((j) => ({ dy: j ? 7 * gauss() : 0, ...twinkle() })));
+const STRAND = Array.from({ length: 600 }, () => [0, 1, 2, 3].map((j) => ({ dy: j ? 11 * gauss() : 0, ...twinkle() })));
 
 const g = $('cloud').getContext('2d');
 
-function paint(x, y, size, alpha, color = '#fff', halo = false) {
+function paint(x, y, size, alpha, color = '#fff') {
   g.fillStyle = color;
   g.globalAlpha = Math.min(1, alpha);
   g.beginPath();
   g.arc(x, y, size, 0, TAU);
   g.fill();
-  if (!halo) return;
-  g.globalAlpha = Math.min(1, alpha) * 0.12;
-  g.beginPath();
-  g.arc(x, y, 9, 0, TAU);
-  g.fill();
 }
 
-const shimmer = (d, now) => (calm.matches ? 1 : 1 + 0.25 * Math.sin(TAU * now / 1000 / d.period + d.phase));
+const shimmer = (d, now) => (calm.matches ? 1 : 1 + 0.4 * Math.sin(TAU * now / 1000 / d.period + d.phase));
 
 function drawStage(name, o, scale, width) {
   g.lineWidth = 1;
   g.strokeStyle = g.fillStyle = '#fff';
-  g.globalAlpha = view === 'failed' ? 0.04 : name === 'doppler' ? 0.05 : 0.08;
-  for (const metres of [0.5, 1, 1.5]) {
+  g.globalAlpha = name === 'doppler' ? 0.05 : 0.09;
+  // on a narrow screen the outer arcs end inside the margin instead of running off it
+  const arcs = [0.5, 1, 1.5].map((metres) => {
+    const r = metres * scale, dx = Math.min(r, width / 2 - 24);
+    return { metres, r, dx, half: Math.asin(r ? dx / r : 0) };
+  });
+  for (const { r, half } of arcs) {
     g.beginPath();
-    g.arc(o.x, o.y, metres * scale, Math.PI, TAU);
+    g.arc(o.x, o.y, r, 1.5 * Math.PI - half, 1.5 * Math.PI + half);
     g.stroke();
   }
   g.globalAlpha = 1;
@@ -428,10 +433,9 @@ function drawStage(name, o, scale, width) {
   g.fillStyle = '#9a9a9a';
   if (name === 'range' && view === 'running') {
     g.textAlign = 'right';
-    for (const metres of [0.5, 1, 1.5]) {
-      // the arc's right end, or where it leaves a narrow screen
-      const r = metres * scale, dx = Math.min(r, width / 2 - 4);
-      g.fillText(`${metres} m`, o.x + dx, o.y - Math.sqrt(r * r - dx * dx) - 4);
+    for (const { metres, r, dx } of arcs) {
+      // above the arc's end; below it where the arc was cut short, so the line does not cross the text
+      g.fillText(`${metres} m`, o.x + dx, o.y - Math.sqrt(r * r - dx * dx) + (dx < r ? 14 : -4));
     }
   }
   g.fillRect(o.x - 14, o.y, 28, 1);
@@ -439,6 +443,8 @@ function drawStage(name, o, scale, width) {
   g.fillText('laptop', o.x, o.y + 18);
   paint(o.x, o.y, 3, 1);
 }
+
+const REACH = 1.45; // metres
 
 function drawDots(now, o, scale) {
   const still = calm.matches;
@@ -448,14 +454,16 @@ function drawDots(now, o, scale) {
     const out = clamp((age - fadeIn - d.hold) / fadeOut, 0, 1);
     const alpha = d.alpha * Math.min(1, age / fadeIn) * (1 - out) ** 2 * shimmer(d, now);
     // Doppler dots travel along their ray at the measured speed: toward the laptop when approaching
-    const r = d.r - (still ? 0 : d.velocity * age / 1000);
+    const travelled = d.r - (still ? 0 : d.velocity * age / 1000);
+    // receding dots stop short of the readout
+    const r = d.velocity ? Math.min(travelled, REACH) : travelled;
     if (r < 0 || alpha <= 0) continue;
     const sin = Math.sin(d.angle), cos = Math.cos(d.angle);
     const x = o.x + scale * r * sin, y = o.y - scale * r * cos;
-    paint(x, y, d.size, alpha, d.color, d.bright);
+    paint(x, y, d.size, alpha, d.color);
     if (d.velocity && !still) {
-      const back = scale * d.velocity * 0.06;
-      g.globalAlpha = Math.min(1, alpha) * 0.4;
+      const back = scale * (Math.min(r + d.velocity * 0.09, REACH) - r);
+      g.globalAlpha = Math.min(1, alpha) * 0.25;
       g.strokeStyle = d.color;
       g.beginPath();
       g.moveTo(x, y);
@@ -472,8 +480,8 @@ function drawStrand(now, width, top, height) {
     const x = 24 + i / 600 * (width - 48), y = mid - 0.9 * v / strand.top * amp;
     const fresh = clamp((i - 0.9 * n) / (0.1 * n), 0, 1);
     STRAND[i].forEach((d, j) => {
-      const alpha = j ? 0.35 : 0.9 + 0.1 * fresh;
-      paint(x, y + d.dy, j ? 0.8 : 1.4, alpha * shimmer(d, now), '#fff', !j && i === n - 1);
+      const alpha = j ? 0.55 : 0.9 + 0.1 * fresh;
+      paint(x, y + d.dy, j ? 0.8 : 1.4, alpha * shimmer(d, now));
     });
   });
 }
@@ -520,7 +528,9 @@ function draw(now) {
   g.fillRect(0, 0, width, height);
   g.globalCompositeOperation = 'lighter';
 
-  const narrow = width <= 600, bottom = narrow ? 176 : 96, top = narrow ? 104 : 128;
+  const narrow = width <= 600, top = narrow ? 150 : 160;
+  // a phone needs room below the laptop for the note and status only while running
+  const bottom = !narrow ? 96 : view === 'running' ? 176 : 104;
   const o = { x: width / 2, y: height - bottom };
   const scale = Math.max(0, Math.min((height - bottom - top) / 1.5, (width / 2 - 16) / 0.7));
   const name = mode();

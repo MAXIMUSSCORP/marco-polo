@@ -324,8 +324,10 @@ export function tonePower(x, fs, f, start = 0, length = x.length) {
 
 export const MIN_SNR_DB = 40; // measured about 80 dB on the dev laptop; echoes sit far below the direct tone
 
+export const MAX_CARRIER_HZ = 20000; // above this, speakers and mics are too uneven to trust an automatic pick
+
 // rec starts with `quiet` samples of silence, followed by each tone in turn at an unknown latency.
-export function pickCarrier(rec, fs, freqs, quiet) {
+export function pickCarrier(rec, fs, freqs, quiet, maxHz = MAX_CARRIER_HZ) {
   const win = Math.round(fs / 10);
   const starts = [];
   for (let s = 0; s + win <= rec.length; s += win) {
@@ -340,9 +342,10 @@ export function pickCarrier(rec, fs, freqs, quiet) {
     const top = starts.map((s) => tonePower(rec, fs, freq, s, win)).sort((a, b) => b - a)[2];
     return { freq, snrDb: db((top + 1e-30) / (noise + 1e-30)) };
   });
-  const best = all.reduce((a, b) => (b.snrDb > a.snrDb ? b : a));
+  const usable = all.filter((a) => a.freq <= maxHz);
+  const best = usable.reduce((a, b) => (b.snrDb > a.snrDb ? b : a));
   // higher is harder to hear: take the highest tone that is nearly as strong as the best and still passes
-  const pick = all.filter((a) => a.snrDb >= Math.max(MIN_SNR_DB, best.snrDb - 10))
+  const pick = usable.filter((a) => a.snrDb >= Math.max(MIN_SNR_DB, best.snrDb - 10))
     .reduce((a, b) => (b.freq > a.freq ? b : a), best);
   return { freq: pick.freq, snrDb: pick.snrDb, ok: pick.snrDb >= MIN_SNR_DB, all };
 }

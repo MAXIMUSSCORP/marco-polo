@@ -24,19 +24,20 @@
   #stop { position: fixed; top: 24px; right: 24px; }
 
   #panel { position: fixed; left: 50%; top: 45%; transform: translate(-50%, -50%); box-sizing: border-box; width: min(44ch, 100vw - 32px); display: flex; flex-direction: column; align-items: center; gap: 16px; text-align: center; }
+  #panel { font-family: var(--mono); }
   #panel h1 { font-size: 28px; line-height: 1.25; }
-  body[data-view=failed] #panel { border: 1px solid #fff; padding: 24px; background: #000; }
   #progress { width: 240px; height: 1px; background: #fff; transform-origin: left; animation: fill 6.6s linear forwards; }
   @keyframes fill { from { transform: scaleX(0); } }
 
-  #readout { position: fixed; top: 32px; left: 0; right: 0; text-align: center; font-family: var(--mono); font-variant-numeric: tabular-nums; pointer-events: none; }
-  #r-label, #r-unit { font-size: 12px; letter-spacing: .08em; color: var(--grey); }
-  #r-label { text-transform: uppercase; }
-  #r-value { font-size: 72px; font-weight: 500; line-height: 1.1; margin-right: 8px; }
+  #readout { position: fixed; top: 56px; left: 0; right: 0; text-align: center; font-family: var(--mono); font-variant-numeric: tabular-nums; pointer-events: none; }
+  #r-label, #r-unit { color: var(--grey); }
+  #r-label { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+  #r-value { font-size: 72px; font-weight: 500; line-height: 1.1; }
+  #r-unit { font-size: 28px; margin-left: 4px; }
 
   #note { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); width: min(64ch, 100vw - 32px); text-align: center; }
   #status { position: fixed; left: 24px; bottom: 16px; max-width: 40ch; }
-  #diag { position: fixed; right: 24px; bottom: 16px; max-width: 34ch; text-align: right; font: 12px/1.45 var(--mono); color: var(--grey); }
+  #diag { position: fixed; right: 40px; bottom: 32px; max-width: 28ch; text-align: right; font: 12px/1.45 var(--mono); color: var(--grey); }
   #tag { position: fixed; top: 6px; left: 50%; transform: translateX(-50%); white-space: nowrap; font: 12px/1 var(--mono); letter-spacing: .08em; background: #000; border: 1px solid #fff; padding: 5px 10px; }
   #bottom { display: contents; }
 
@@ -50,8 +51,10 @@
   @media (max-width: 600px) {
     #stop { top: 16px; right: 16px; min-height: 44px; }
     #panel button { min-height: 44px; }
-    #readout { top: 30px; }
+    #readout { top: 76px; }
     #r-value { font-size: 40px; }
+    #r-unit { font-size: 18px; }
+    #panel h1 { font-size: 24px; }
     #bottom { display: flex; flex-direction: column; gap: 6px; position: fixed; left: 16px; right: 16px; bottom: 8px; font-size: 13px; line-height: 1.35; text-align: center; }
     #note, #status, fieldset { position: static; transform: none; width: auto; max-width: none; }
     #note { order: 1; }
@@ -84,9 +87,9 @@
 <div id="bottom">
   <fieldset>
     <legend class="quiet">Mode</legend>
-    <label><input type="radio" name="mode" value="doppler" checked>Doppler</label>
+    <label><input type="radio" name="mode" value="doppler">Doppler</label>
     <label><input type="radio" name="mode" value="breathing">Breathing</label>
-    <label><input type="radio" name="mode" value="range">Range</label>
+    <label><input type="radio" name="mode" value="range" checked>Range</label>
   </fieldset>
   <p id="note" hidden></p>
   <p id="status" role="status"></p>

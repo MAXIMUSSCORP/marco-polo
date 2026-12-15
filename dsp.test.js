@@ -271,3 +271,11 @@ test('self-test refuses when the tone is not heard, or the mic gives zeros', () 
   lateMic.fill(0, 0, FS);
   assert.equal(pickCarrier(lateMic, FS, FREQS, FS).ok, false);
 });
+
+test('self-test never picks a carrier above 20 kHz unless that limit is raised', () => {
+  const gains = [0, 0, 0, 0, 0, 0.05, 0.1, 0.1, 0.1];
+  const r = pickCarrier(sweep(gains, 0.1), FS, FREQS, FS);
+  assert.ok(r.ok);
+  assert.equal(r.freq, 20000);
+  assert.equal(pickCarrier(sweep(gains, 0.1), FS, FREQS, FS, 20500).freq, 20500);
+});
