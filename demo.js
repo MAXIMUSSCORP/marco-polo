@@ -37,9 +37,9 @@ function echoes(tr, ti, n, list) {
 // Returns a function that gives the next block of samples.
 // range: the full-band chirp. doppler and all: the tone plus the narrower chirp, as the page sends them (fc is the tone dualSignal chose).
 // breathing: the tone alone.
-export function simulate(mode, fs, fc) {
+export function simulate(mode, fs, fc, chirps = true) {
   let n0 = 0;
-  const dual = mode === 'doppler' || mode === 'all' ? dualSignal(fc, fs) : null;
+  const dual = chirps && (mode === 'doppler' || mode === 'all') ? dualSignal(fc, fs) : null;
   const tx = mode === 'range' ? makeChirp(fs) : dual?.tx;
   if (!tx) {
     return () => Float32Array.from({ length: 1024 }, () => {

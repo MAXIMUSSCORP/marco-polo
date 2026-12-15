@@ -4,7 +4,7 @@ import {
 } from './dsp.js';
 import { simulate } from './demo.js';
 import {
-  ARC_POOL, STAGE_M, allLayout, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit,
+  ARC_POOL, STAGE_M, allLayout, dopplerDotAt, dopplerDotFade, dopplerStart, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit,
   ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, LABEL_PITCH, labelAlpha, labelDots, labelFade, layoutLabels,
   noEchoLabel, reconcileArcs, wallEcho, roomLine, roundTo, spacingFactor, stageLayout, stripX,
 } from './view.js';
@@ -23,6 +23,8 @@ const DEMO = PARAMS.has('demo');
 const asked = Number(PARAMS.get('f'));
 const FORCED = asked >= 18000 && asked <= 20500 ? asked : null;
 const TONES = FORCED ? [FORCED] : SWEEP;
+// ?chirp=0: Doppler and All send the tone alone, to compare their reach with the tone and chirps together.
+const CHIRPS = PARAMS.get('chirp') !== '0';
 const IDLE_TEXT = DEMO
   ? 'This page shows a simulated signal. Press Start: the mic is not used and nothing is played.'
   : 'Press Start. The laptop plays a high tone through its speakers and listens with its mic. Audio stays on this computer.';
@@ -184,7 +186,7 @@ function startMode(s) {
   s.trace = null; // a trace belongs to one mode and one carrier
   // Doppler and All send the tone and chirps together: the tone moves to a whole number of cycles per chirp period, the chirps sit below it
   const both = name === 'doppler' || name === 'all';
-  s.dual = both ? dualSignal(s.pick, fs) : null;
+  s.dual = both && CHIRPS ? dualSignal(s.pick, fs) : null;
   s.fc = s.dual?.tone ?? s.pick;
   s.tone = name !== 'range';
   s.breath = name === 'breathing' || name === 'all';
@@ -204,11 +206,11 @@ function startMode(s) {
   s.fill = 0;
   s.range = null;
   s.tx = name === 'range' ? makeChirp(fs) : s.dual?.tx ?? null;
-  s.chirp = both && !s.dual ? 'none' : 'ok';
-  say(`${s.passed} Keep still for a moment.${s.chirp === 'none' ? ' The tone is too low to leave room for chirps, so there is no room profile.' : ''}`);
+  s.chirp = both && !s.dual ? (CHIRPS ? 'none' : 'off') : 'ok';
+  say(`${s.passed} Keep still for a moment.${s.chirp === 'none' ? ' The tone is too low to leave room for chirps, so there is no room profile.' : s.chirp === 'off' ? ' Chirps are switched off (?chirp=0), so there is no room profile.' : ''}`);
 
   if (s.demo) {
-    const next = simulate(name, fs, s.fc), t0 = performance.now();
+    const next = simulate(name, fs, s.fc, CHIRPS), t0 = performance.now();
     let sent = 0;
     s.timer = setInterval(() => {
       const want = (performance.now() - t0) / 1000 * fs;
@@ -616,7 +618,7 @@ function spawnDoppler(hits, strip) {
       if (strip) {
         if (vdots.length < POOL) vdots.push({ ...dot, dy: gauss(), hold: 600, fadeOut: 900 });
       } else {
-        spawn({ ...dot, r: 0.2 + 1.2 * Math.random(), angle: degrees(18) * gauss(), hold: 300, fadeOut: 300 });
+        spawn({ ...dot, r: dopplerStart(Math.random), angle: degrees(18) * gauss(), hold: 300, fadeOut: 300 });
       }
     }
   }
@@ -715,8 +717,6 @@ function syncLabels(now) {
   }
 }
 
-const REACH = 1.45; // metres
-
 function drawDots(now, lay) {
   const still = calm.matches;
   dots = dots.filter((d) => now - d.born < (still ? 150 + d.hold + 150 : d.fadeIn + d.hold + d.fadeOut));
@@ -725,19 +725,19 @@ function drawDots(now, lay) {
     const out = clamp((age - fadeIn - d.hold) / fadeOut, 0, 1);
     const alpha = d.alpha * Math.min(1, age / fadeIn) * (1 - out) ** 2 * shimmer(d, now);
     // Doppler dots travel along their ray at the measured speed: toward the laptop when approaching
-    const travelled = d.r - (still ? 0 : d.velocity * age / 1000);
-    // receding dots stop short of the readout
-    const r = d.velocity ? Math.min(travelled, REACH) : travelled;
-    if (r < 0 || alpha <= 0) continue;
+    const r = dopplerDotAt(d.r, d.velocity, age / 1000, still);
+    // they leave through the stage's far edge; no distance on the stage is where they stop
+    const fade = d.velocity ? dopplerDotFade(r) : 1;
+    if (r < 0 || alpha <= 0 || fade <= 0) continue;
     // inside the fan and the screen edges; only the decorative angle gives way, never the distance
     const limit = fanLimit(lay, r);
     const angle = clamp(d.angle, -limit, limit);
     const sin = Math.sin(angle), cos = Math.cos(angle);
     const { x, y } = place(r, angle, lay);
-    paint(x, y, d.size, alpha);
+    paint(x, y, d.size, alpha * fade);
     if (d.velocity && !still) {
-      const back = lay.S * (Math.min(r + d.velocity * 0.09, REACH) - r);
-      g.globalAlpha = Math.min(1, alpha) * 0.25;
+      const back = lay.S * d.velocity * 0.09;
+      g.globalAlpha = Math.min(1, alpha * fade) * 0.25;
       g.strokeStyle = '#fff';
       g.lineWidth = 1.5;
       g.beginPath();
@@ -812,7 +812,7 @@ const dopplerHead = (p, s, now) => {
 const breathHead = (p, s) => head(p, 'Breaths per minute', strand && !s.toneLost ? strand.bpm.toFixed(0) : undefined);
 
 function updateReadouts(s, now, name) {
-  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp === 'none' ? 'none' : s.room === null ? 'lost' : 'ok', step }));
+  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp !== 'ok' ? s.chirp : s.room === null ? 'lost' : 'ok', step }));
   if (name === 'range') { rangeHead(s, now, 0.05); room(0.05); }
   else if (name === 'doppler') { dopplerHead('r', s, now); room(0.1); }
   else if (name === 'breathing') breathHead('r', s);
@@ -820,6 +820,7 @@ function updateReadouts(s, now, name) {
     rangeHead(s, now, 0.1);
     room(0.1);
     setText('r-state', s.chirp === 'none' ? 'No chirps: the tone is too low to leave room for them.'
+      : s.chirp === 'off' ? 'No chirps: switched off by ?chirp=0.'
       : s.room === null ? "The mic can't pick out the chirp. Raise the volume."
         : s.rangeStatus !== 'live' ? 'Keep still, learning the room.' : '');
     dopplerHead('d', s, now);

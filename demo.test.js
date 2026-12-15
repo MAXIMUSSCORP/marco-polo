@@ -98,3 +98,10 @@ for (const fc of [19000, 20000]) {
     assert.equal(many, 0, `${many} periods drew more than one hand`);
   });
 }
+
+test('simulate with chirps off is the tone alone in Doppler and All', () => {
+  for (const mode of ['doppler', 'all']) {
+    const next = simulate(mode, FS, FC, false), a = next();
+    assert.equal(a.length, 1024, `${mode}: blocks of the tone-only path`);
+  }
+});

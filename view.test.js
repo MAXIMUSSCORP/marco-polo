@@ -5,6 +5,7 @@ import {
   stageLayout, allLayout, fanLimit, arcSpacing, arcAlpha, arcFlicker, arcFade, arcDots, spacingFactor,
   reconcileArcs, metresText, roomLine, stripX, DESK_BOTTOM, noEchoLabel, ARC_FLOOR, DOT_MIN,
   wallEcho, labelSize, labelDots, labelFade, labelAlpha, layoutLabels, LABEL_PITCH,
+  STAGE_M, dopplerStart, dopplerDotAt, dopplerDotFade,
 } from './view.js';
 
 const deg = (r) => r * 180 / Math.PI;
@@ -175,6 +176,7 @@ test('ROOM line: says only the wall, once confirmed', () => {
   assert.equal(roomLine({ ...live, status: 'locking', room: [] }), 'ROOM learning');
   assert.equal(roomLine({ ...live, room: null, chirp: 'lost' }), "ROOM the mic can't pick out the chirp");
   assert.equal(roomLine({ ...live, room: [], chirp: 'none' }), 'ROOM no chirps: the tone is too low to leave room for them');
+  assert.equal(roomLine({ ...live, room: [], chirp: 'off' }), 'ROOM no chirps: switched off by ?chirp=0');
 });
 
 test('ROOM line says nothing about how near the room is not measured, and the page carries no notes or warnings', async () => {
@@ -274,4 +276,19 @@ test('velocity strip: zero in the middle, away left, toward right, clamped to th
   assert.equal(stripX(2, 2, strip), 1196 + 212);
   assert.equal(stripX(-1, 2, strip), 1196 - 106);
   assert.equal(stripX(9, 2, strip), 1196 + 212);
+});
+
+test('doppler dots: start anywhere on the stage and travel with the speed, with no cap curve', () => {
+  assert.equal(dopplerStart(() => 0), 0.2);
+  assert.ok(dopplerStart(() => 0.999) > STAGE_M - 0.3);
+  assert.ok(dopplerStart(() => 0.5) > 1.45, 'the middle of the spread is past the old cap');
+  // a receding dot keeps going past 1.45 m, an approaching one falls into the laptop
+  assert.ok(dopplerDotAt(1.4, -1.2, 0.7) > 2.2);
+  assert.ok(dopplerDotAt(1.4, 1.2, 0.7) < 0.6);
+  assert.equal(dopplerDotAt(1.4, 1.2, 0.7, true), 1.4);
+  // faded out only toward the stage's own top edge, not at a distance well inside it
+  assert.equal(dopplerDotFade(1.45), 1);
+  assert.equal(dopplerDotFade(2.5), 1);
+  assert.equal(dopplerDotFade(STAGE_M), 0);
+  assert.ok(dopplerDotFade(STAGE_M - 0.1) > 0 && dopplerDotFade(STAGE_M - 0.1) < 1);
 });

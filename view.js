@@ -7,6 +7,12 @@ export const STAGE_M = 3;
 export const FAN = 70 * Math.PI / 180;
 export const ARC_POOL = 900;
 
+// Doppler dots are decoration: where one starts and how far it goes is not a distance. They start anywhere on the stage and
+// travel off its far edge, so no curve of any distance shows where the sensing "stops".
+export const dopplerStart = (rand) => 0.2 + (STAGE_M - 0.4) * rand();
+export const dopplerDotAt = (r0, velocity, ageS, calm = false) => (calm ? r0 : r0 - velocity * ageS);
+export const dopplerDotFade = (r) => clamp((STAGE_M - r) / 0.3, 0, 1);
+
 // Single modes (Range, Doppler): one stage, laptop at the bottom centre.
 export const DESK_BOTTOM = 96;
 export function stageLayout(w, h, running) {
@@ -156,8 +162,9 @@ export const roundTo = (v, step) => Math.round(v / step) * step;
 const digits = (v, step) => roundTo(v, step).toFixed(step >= 0.1 ? 1 : 2);
 export const metresText = (v, step) => `${digits(v, step)} m`;
 
-// chirp: 'ok', 'lost' (heard before, not now) or 'none' (the tone leaves no room to send one). room: null when lost.
+// chirp: 'ok', 'lost' (heard before, not now), 'none' (the tone leaves no room to send one) or 'off' (?chirp=0). room: null when lost.
 export function roomLine({ room, status, chirp, step }) {
+  if (chirp === 'off') return 'ROOM no chirps: switched off by ?chirp=0';
   if (chirp === 'none') return 'ROOM no chirps: the tone is too low to leave room for them';
   if (chirp === 'lost' || room === null) return "ROOM the mic can't pick out the chirp";
   if (status !== 'live') return 'ROOM learning';
