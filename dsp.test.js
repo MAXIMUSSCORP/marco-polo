@@ -111,6 +111,63 @@ test('breathing: still room, pure noise, one step, steady drift: no figure', () 
   assert.equal(slow(scene({ seconds: 30, distance: (t) => 0.5 + 0.0002 * t })).bpm, null);
 });
 
+// Slow baseband (20 Hz) shaped like the measured trace on a laptop at 0.5 m: carrier 1, noise 0.8 % of it
+// (the trace's floor), breathing as about 0.075 rad rms of phase, and a wander of 0.05 to 0.14 Hz (as strong as the
+// breathing itself in the trace) plus a slow random walk.
+function walk(seed, step) {
+  const g = rng(seed), w = [0];
+  for (let i = 1; i < 2000; i++) w.push(w[i - 1] + step * g());
+  return (t) => w[Math.min(1999, Math.round(t * 20))];
+}
+
+function trace20({ seconds, bpm = 0, swing = 0.106, ampSwing = 0, wander = 0.1, noise = 0.008, seed = 1, tone = null }) {
+  const g = rng(seed), n = Math.round(seconds * 20), re = new Float64Array(n), im = new Float64Array(n);
+  const pw = walk(seed + 100, wander / 25), aw = walk(seed + 200, wander / 400), g2 = rng(seed + 300);
+  const ph = [0.05, 0.08, 0.11, 0.14].map((f) => [f, TAU * (g2() % 1)]);
+  const slowWander = (t) => wander * ph.reduce((s, [f, p]) => s + Math.sin(TAU * f * t + p), 0) / 2;
+  for (let i = 0; i < n; i++) {
+    const t = i / 20, b = Math.sin(TAU * (bpm / 60) * t + 1);
+    const a = 1 + aw(t) + ampSwing * b, p = 0.9 + pw(t) + slowWander(t) + swing * b;
+    re[i] = a * Math.cos(p) + noise * g() + (tone ? tone.amp * Math.cos(TAU * tone.hz * t) : 0);
+    im[i] = a * Math.sin(p) + noise * g() + (tone ? tone.amp * Math.sin(TAU * tone.hz * t) : 0);
+  }
+  return breathing(re, im, 20);
+}
+
+for (const [bpm, seed, seconds] of [[14, 1, 30], [14, 2, 30], [14, 3, 25], [13, 4, 30], [18, 5, 30], [22, 6, 25], [14, 7, 30]]) {
+  test(`breathing: measured-size ${bpm} per minute (${seconds} s, seed ${seed}) with drift and noise`, () => {
+    const r = trace20({ seconds, bpm, seed });
+    assert.ok(r.bpm !== null, r.reason);
+    assert.ok(Math.abs(r.bpm - bpm) < 2, `got ${r.bpm}`);
+  });
+}
+
+test('breathing: measured-size breathing seen as amplitude only', () => {
+  const r = trace20({ seconds: 30, bpm: 14, swing: 0, ampSwing: 0.1 });
+  assert.ok(r.bpm !== null, r.reason);
+  assert.ok(Math.abs(r.bpm - 14) < 2, `got ${r.bpm}`);
+});
+
+test('breathing: wander, noise and humming without breathing: no figure', () => {
+  for (let seed = 1; seed <= 12; seed++) {
+    assert.equal(trace20({ seconds: 30, seed }).bpm, null, `drift and noise only, seed ${seed}`);
+    assert.equal(trace20({ seconds: 25, seed, wander: 0.2 }).bpm, null, `strong wander, seed ${seed}`);
+  }
+  assert.equal(trace20({ seconds: 30, wander: 0, swing: 0, noise: 0.001 }).bpm, null, 'still room, very quiet');
+  assert.equal(trace20({ seconds: 30, wander: 0, swing: 0, noise: 0.008, seed: 4 }).bpm, null, 'noise only');
+  for (const hz of [0.9, 1.7, 3.1, 5]) {
+    assert.equal(trace20({ seconds: 30, tone: { hz, amp: 0.05 } }).bpm, null, `${hz} Hz hum`);
+  }
+  // a hum that is larger than any breathing, and a breather who is smaller than the hum
+  assert.equal(trace20({ seconds: 30, bpm: 14, tone: { hz: 1.2, amp: 0.2 } }).bpm, null, 'loud hum over breathing');
+});
+
+test('breathing: under 25 s of data: still collecting, no figure', () => {
+  const r = trace20({ seconds: 24, bpm: 14 });
+  assert.equal(r.bpm, null);
+  assert.equal(r.reason, 'collecting');
+});
+
 test('breathing: too little data: no figure', () => {
   assert.equal(slow(scene({ seconds: 8, distance: (t) => 0.5 + 0.004 * Math.sin(TAU * 0.25 * t) })).bpm, null);
 });

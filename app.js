@@ -1,5 +1,5 @@
 import {
-  C, RANGE, RANGE_PERIOD, DOPPLER, MIN_SNR_DB, demodulate, dopplerFrame, breathing,
+  C, RANGE, RANGE_PERIOD, DOPPLER, BREATH, MIN_SNR_DB, demodulate, dopplerFrame, breathing,
   makeChirp, rangeStep, tonePower, pickCarrier, interChannel,
 } from './dsp.js';
 import { simulate } from './demo.js';
@@ -308,7 +308,7 @@ function onFrame(s, frame, rate) {
   if (result.bpm === null) {
     strand = null;
     say(result.reason === 'collecting'
-      ? `${s.passed} Collecting: ${Math.floor(slow.re.length / (rate / 50))} of 20 seconds. Sit still.`
+      ? `${s.passed} Collecting: ${Math.floor(slow.re.length / (rate / 50))} of ${BREATH.minSeconds} seconds. Sit still.`
       : `${s.passed} No breathing figure: ${result.reason}.`);
     return;
   }

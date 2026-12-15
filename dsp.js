@@ -165,14 +165,42 @@ function fitCircle(u, v) {
   const det = suu * svv - suv * suv;
   if (det <= 1e-9 * suu * svv) return null;
   const cu = (a * svv - b * suv) / (2 * det), cv = (b * suu - a * suv) / (2 * det);
-  return { cu, cv, r: Math.sqrt(cu * cu + cv * cv + (suu + svv) / u.length) };
+  const r = Math.sqrt(cu * cu + cv * cv + (suu + svv) / u.length);
+  let sq = 0;
+  for (let i = 0; i < u.length; i++) sq += (Math.hypot(u[i] - cu, v[i] - cv) - r) ** 2;
+  return { cu, cv, r, ringy: Math.sqrt(sq / u.length) / r }; // ringy: 0 for points exactly on the circle
 }
+
+// Minus a running mean of 8 s, which takes the 0.05 to 0.12 Hz wander down by half or more and leaves 0.2 Hz and up.
+function highpass(x, rate) {
+  const h = Math.round(4 * rate), out = new Float64Array(x.length);
+  for (let i = 0; i < x.length; i++) {
+    const k = Math.min(h, i, x.length - 1 - i);
+    let s = 0;
+    for (let j = i - k; j <= i + k; j++) s += x[j];
+    out[i] = x[i] - s / (2 * k + 1);
+  }
+  return out;
+}
+
+export const BREATH = {
+  minSeconds: 25,
+  minHz: 0.2,       // 12 per minute; slower is indistinguishable from the wander that fills 0.03 to 0.15 Hz
+  maxHz: 0.6,
+  ringy: 0.25,          // an arc can stand alone only if its points lie this close to a circle
+  minTurn: 3,           // under half a turn the axis reading is already proportional to phase
+  maxTurn: 6 * Math.PI, // most the echo's phase can swing in one window and still be a breath, not noise going round
+  searchHz: 3,      // a louder peak anywhere up to here that is not breathing vetoes the figure
+  halfHz: 0.08,     // each half of the window must put its peak this close to the whole window's
+  bandHz: 1,        // the peak must hold half the power below this
+  sideHz: [0.005, 0.02, 0.05, 0.1], // a real line is a local maximum at these distances; the end of a slope is not
+};
 
 // re/im: slow baseband (about 20 Hz). bpm is null unless a clear periodic motion stands above the noise.
 export function breathing(re, im, rate) {
   const no = (reason) => ({ bpm: null, wave: null, reason });
   const n = re.length, seconds = n / rate;
-  if (seconds < 20) return no('collecting');
+  if (seconds < BREATH.minSeconds) return no('collecting');
 
   let mx = 0, my = 0;
   for (let i = 0; i < n; i++) { mx += re[i] / n; my += im[i] / n; }
@@ -190,37 +218,84 @@ export function breathing(re, im, rate) {
   if (!(rms > 4 * sigma)) return no('no motion above the noise');
   if (rms > 0.5 * Math.hypot(mx, my)) return no('signal unstable or too much movement');
 
-  const axis = 0.5 * Math.atan2(2 * suv, suu - svv);
-  let wave = Float64Array.from(u, (x, i) => x * Math.cos(axis) + v[i] * Math.sin(axis));
+  // The axis comes from the movement without the slow wander, which is often larger and not the breathing.
+  const uh = highpass(u, rate), vh = highpass(v, rate);
+  let hh = 0, kk = 0, hk = 0;
+  for (let i = 0; i < n; i++) { hh += uh[i] * uh[i]; kk += vh[i] * vh[i]; hk += uh[i] * vh[i]; }
+  const axis = 0.5 * Math.atan2(2 * hk, hh - kk);
+  let wave = Float64Array.from(uh, (x, i) => x * Math.cos(axis) + vh[i] * Math.sin(axis));
   const span = Math.max(...wave) - Math.min(...wave);
   const fit = fitCircle(u, v);
-  // Only a visibly curved arc locates the circle's centre; otherwise the projection is already proportional to phase.
+  // A curved arc locates the circle's centre, and the angle round it is proportional to phase even when a deep breath
+  // makes the echo go round. A blob of noise also fits a circle, but it spins round it many times; a breath turns the
+  // echo two or three times at most.
+  let arc = null;
   if (fit && fit.r < span) {
-    wave = unwrap(Array.from(u, (x, i) => Math.atan2(v[i] - fit.cv, x - fit.cu)));
+    const turns = unwrap(Array.from(u, (x, i) => Math.atan2(v[i] - fit.cv, x - fit.cu)));
+    const swing = Math.max(...turns) - Math.min(...turns);
+    if (swing > BREATH.minTurn && swing < BREATH.maxTurn) arc = highpass(turns, rate);
   }
-  const mean = wave.reduce((s, x) => s + x, 0) / n;
-  wave = wave.map((x) => x - mean);
-
-  const x = wave.map((s, i) => s * (0.5 - 0.5 * Math.cos(TAU * i / n)));
-  const df = 0.005, spec = [];
-  for (let k = 6; k <= 600; k++) {
-    const f = k * df;
-    let r = 0, q = 0;
-    for (let i = 0; i < n; i++) {
-      r += x[i] * Math.cos(TAU * f * i / rate);
-      q += x[i] * Math.sin(TAU * f * i / rate);
+  // The echo can move along an axis so that only the second harmonic of the breathing shows, or so far that one axis is
+  // useless. So the arc and the other axis are tried too, but wander curves into both, so neither is trusted alone unless
+  // the points really lie on a circle. Where they disagree with the strongest axis there is no figure.
+  const across = Float64Array.from(uh, (x, i) => -x * Math.sin(axis) + vh[i] * Math.cos(axis));
+  const f0 = rhythm([wave], rate);
+  const g = arc && rhythm([arc], rate);
+  let f = f0, shown = wave;
+  if (f0 === null) {
+    if (g === null || g === undefined || fit.ringy > BREATH.ringy) return no('no steady breathing rhythm');
+    f = g; shown = arc;
+  } else {
+    for (const [series, h] of [[arc, g], [across, rhythm([across], rate)]]) {
+      if (h === null || h === undefined) continue;
+      if (Math.abs(2 * h - f0) <= 4 / 60) { f = h; shown = series; } else if (series === arc && Math.abs(h - f0) > 2 / 60) return no('no steady breathing rhythm');
     }
-    spec.push({ f, p: r * r + q * q });
   }
+  const mean = shown.reduce((s, x) => s + x, 0) / n;
+  return { bpm: 60 * f, wave: Float64Array.from(shown, (x) => x - mean), reason: '' };
+}
+
+// Frequency in Hz of the one steady rhythm in the series (all axes summed), or null.
+function rhythm(series, rate) {
+  const n = series[0].length, seconds = n / rate;
+  // Slow wander (posture, carrier drift) fills 0.03 to 0.15 Hz and in the measured trace is as strong as the breathing,
+  // so the search starts above it. The side checks below still see it, and refuse a peak that is only its slope.
+  const power = (f, from = 0, len = n) => {
+    let sum = 0;
+    for (const w of series) {
+      const m = w.slice(from, from + len).reduce((s, x) => s + x, 0) / len;
+      let r = 0, q = 0;
+      for (let i = 0; i < len; i++) {
+        const x = (w[from + i] - m) * (0.5 - 0.5 * Math.cos(TAU * i / len));
+        r += x * Math.cos(TAU * f * (from + i) / rate);
+        q += x * Math.sin(TAU * f * (from + i) / rate);
+      }
+      sum += r * r + q * q;
+    }
+    return sum;
+  };
+  const df = 0.005, spec = [];
+  for (let f = BREATH.minHz; f <= BREATH.searchHz + 1e-9; f += df) spec.push({ f, p: power(f) });
   const peak = spec.reduce((a, b) => (b.p > a.p ? b : a));
-  if (peak.f < 0.1 || peak.f > 0.6) return no('no steady breathing rhythm');
+  if (peak.f > BREATH.maxHz) return null;
   let near = 0, total = 0;
   for (const s of spec) {
-    total += s.p;
+    if (s.f <= BREATH.bandHz) total += s.p;
     if (Math.abs(s.f - peak.f) <= 2 / seconds) near += s.p;
   }
-  if (near < 0.5 * total) return no('no steady breathing rhythm');
-  return { bpm: 60 * peak.f, wave, reason: '' };
+  if (near < 0.5 * total) return null;
+  if (BREATH.sideHz.some((d) => power(peak.f - d) > peak.p || power(peak.f + d) > peak.p)) return null;
+  // A steady rhythm shows at the same rate in both halves; a random bump in the wander does not repeat.
+  const half = n >> 1;
+  for (const from of [0, n - half]) {
+    let best = 0, at = 0;
+    for (let f = BREATH.minHz; f <= BREATH.maxHz + 1e-9; f += 0.01) {
+      const p = power(f, from, half);
+      if (p > best) { best = p; at = f; }
+    }
+    if (Math.abs(at - peak.f) > BREATH.halfHz) return null;
+  }
+  return peak.f;
 }
 
 export function makeChirp(fs, { period = RANGE_PERIOD, duration = 0.01, f0 = 18000, f1 = 20500 } = {}) {
