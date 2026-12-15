@@ -175,9 +175,10 @@ function fitCircle(u, v) {
   return { cu, cv, r, ringy: Math.sqrt(sq / u.length) / r }; // ringy: 0 for points exactly on the circle
 }
 
-// Minus a running mean of 8 s, which takes the 0.05 to 0.12 Hz wander down by half or more and leaves 0.2 Hz and up.
+// Minus a running mean of 6 s, which takes the 0.05 to 0.12 Hz wander down by a third or more and leaves 0.2 Hz and up. A longer mean
+// lets the wander's skirt (a lump near 0.15 Hz in the second trace) spill into 0.2 to 0.3 Hz and swamp a deep breath's peak.
 function highpass(x, rate) {
-  const h = Math.round(4 * rate), out = new Float64Array(x.length);
+  const h = Math.round(3 * rate), out = new Float64Array(x.length);
   for (let i = 0; i < x.length; i++) {
     const k = Math.min(h, i, x.length - 1 - i);
     let s = 0;

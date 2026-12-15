@@ -148,6 +148,62 @@ test('breathing: measured-size breathing seen as amplitude only', () => {
   assert.ok(Math.abs(r.bpm - 14) < 2, `got ${r.bpm}`);
 });
 
+// The second trace (a deep breather, carrier 4x weaker, noise 0.9 % of it): the echo rides on the carrier as
+// carrier * (1 + echo * e^(j swing sin)), so a swing of 1 to 2.5 rad wraps the echo's own phase while the whole vector
+// moves about as much as in the first trace. Wander as in trace20 plus lumps at 0.11 to 0.17 Hz, and a breath rate that drifts.
+function deepTrace({ seconds = 30, bpm = 0, swing = 1, echo = 0.1, noise = 0.009, lump = 0, jitter = 0, harm = 0, seed = 1, tone = null, wander = 0.1 }) {
+  const g = rng(seed), g2 = rng(seed + 300), g3 = rng(seed + 500), n = Math.round(seconds * 20), re = new Float64Array(n), im = new Float64Array(n);
+  const ph = [0.05, 0.08, 0.11, 0.14].map((f) => [f, TAU * (g2() % 1)]);
+  const lumps = [0.11, 0.14, 0.17].map((f) => [f * (1 + 0.1 * g3()), TAU * (g3() % 1), lump * (0.5 + Math.abs(g3()))]);
+  let w = 0, fm = 0, bph = 1;
+  for (let i = 0; i < n; i++) {
+    const t = i / 20;
+    w += (wander / 25) * g(); fm = 0.98 * fm + 0.02 * g3();
+    bph += TAU * (bpm / 60) * (1 + 4 * jitter * fm) / 20;
+    const p = 0.9 + w + wander * ph.reduce((a, [f, q]) => a + Math.sin(TAU * f * t + q), 0) / 2 + lumps.reduce((a, [f, q, m]) => a + m * Math.sin(TAU * f * t + q), 0);
+    const phi = bpm ? swing * (Math.sin(bph) + harm * Math.sin(2 * bph + 2)) : 0;
+    const x = 1 + echo * Math.cos(phi), y = echo * Math.sin(phi), mag = Math.hypot(x, y), a = p + Math.atan2(y, x);
+    re[i] = mag * Math.cos(a) + noise * g() + (tone ? tone.amp * Math.cos(TAU * tone.hz * t) : 0);
+    im[i] = mag * Math.sin(a) + noise * g() + (tone ? tone.amp * Math.sin(TAU * tone.hz * t) : 0);
+  }
+  return breathing(re, im, 20);
+}
+
+test('breathing: wander lumps near 0.11 to 0.17 Hz and a drifting breath rate still read within 2 per minute', () => {
+  let ok = 0, all = 0;
+  for (let seed = 1; seed <= 12; seed++) for (const bpm of [15, 17, 19]) {
+    const r = deepTrace({ bpm, seed, lump: 0.025, jitter: 0.06, swing: 1.06 });
+    all++;
+    if (r.bpm !== null && Math.abs(r.bpm - bpm) < 2) ok++;
+  }
+  assert.ok(ok >= 0.85 * all, `${ok} of ${all}`);
+});
+
+test('breathing: deep breathing (echo phase swing 1 to 2.5 rad, 16 to 20 per minute) at the measured noise level', () => {
+  for (const bpm of [16, 18, 20]) for (const swing of [1, 1.5, 2.5]) for (const seed of [1, 2]) for (const seconds of [25, 30]) {
+    const r = deepTrace({ bpm, swing, seed, seconds });
+    assert.ok(r.bpm !== null && Math.abs(r.bpm - bpm) < 2, `${bpm}/min, swing ${swing}, seed ${seed}, ${seconds} s: ${r.bpm ?? r.reason}`);
+  }
+  for (const swing of [1, 2]) for (const seed of [1, 2]) {
+    const r = deepTrace({ bpm: 17, swing, seed, harm: 0.3 });
+    assert.ok(r.bpm !== null && Math.abs(r.bpm - 17) < 2, `with a second harmonic, swing ${swing}, seed ${seed}: ${r.bpm ?? r.reason}`);
+  }
+});
+
+test('breathing: weaker carrier (noise 1.8 % of it, twice the measured) with a deep breath', () => {
+  for (const bpm of [14, 17]) for (const seed of [1, 2, 3]) {
+    const r = deepTrace({ bpm, swing: 1.5, seed, noise: 0.018 });
+    assert.ok(r.bpm !== null && Math.abs(r.bpm - bpm) < 2, `${bpm}/min, seed ${seed}: ${r.bpm ?? r.reason}`);
+  }
+});
+
+test('breathing: humming over deep breathing, or alone: no figure', () => {
+  for (const hz of [0.7, 1.5, 3.1]) {
+    assert.equal(deepTrace({ tone: { hz, amp: 0.05 } }).bpm, null, `${hz} Hz hum, no breathing`);
+    assert.equal(deepTrace({ bpm: 17, swing: 1.5, tone: { hz, amp: 0.3 } }).bpm, null, `${hz} Hz hum louder than deep breathing`);
+  }
+});
+
 test('breathing: wander, noise and humming without breathing: no figure', () => {
   for (let seed = 1; seed <= 12; seed++) {
     assert.equal(trace20({ seconds: 30, seed }).bpm, null, `drift and noise only, seed ${seed}`);
