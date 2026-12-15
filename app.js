@@ -2,29 +2,64 @@ import {
   C, RANGE, RANGE_PERIOD, DOPPLER, MIN_SNR_DB, demodulate, dopplerFrame, breathing,
   makeChirp, rangeStep, tonePower, pickCarrier,
 } from './dsp.js';
+import { simulate } from './demo.js';
 
 const LEVEL = 0.2;
 const SWEEP = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 // Limit: speaker-to-mic distance not measured, so ranges read short by up to half of it; set after the tape check.
 const DIRECT_PATH_M = 0;
 
+// The simulated signal runs only when the address asks for it, never as a stand-in for a mic that failed.
+const DEMO = new URLSearchParams(location.search).has('demo');
+const IDLE_TEXT = DEMO
+  ? 'This page shows a simulated signal. Press Start: the mic is not used and nothing is played.'
+  : 'Press Start. The laptop plays a high tone through its speakers and listens with its mic. Audio stays on this computer.';
+
 const $ = (id) => document.getElementById(id);
-const say = (text) => { $('status').textContent = text; };
+const setText = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
+const say = (text) => setText('status', text);
 const mode = () => document.querySelector('input[name=mode]:checked').value;
-const canvas = (name) => $(name).querySelector('canvas');
 
 let session = null;
+let view = 'idle'; // idle, testing, running, failed
 
-function stop(message) {
+function show(next, text = IDLE_TEXT) {
+  view = next;
+  document.body.dataset.view = next;
+  const busy = next === 'testing' || next === 'running';
+  const hadFocus = [$('start'), $('stop')].includes(document.activeElement);
+  $('start').hidden = busy;
+  $('stop').hidden = !busy;
+  if (hadFocus) $(busy ? 'stop' : 'start').focus();
+  setText('panel-text', text);
+  $('panel-warn').hidden = next !== 'idle' || DEMO;
+  $('panel').querySelector('h1').classList.toggle('quiet', next === 'testing' || next === 'failed');
+  $('progress').hidden = true;
+  $('readout').hidden = next !== 'running';
+  $('note').hidden = next !== 'running';
+  if (!busy) $('diag').textContent = '';
+}
+
+function stop(message = '') {
   const s = session;
   session = null;
-  if (message) say(message);
+  clearScene();
+  say(message);
+  show('idle');
   if (!s) return;
+  clearInterval(s.timer);
+  if (!s.ctx) return;
   const now = s.ctx.currentTime;
   s.out.gain.setValueAtTime(1, now);
   s.out.gain.linearRampToValueAtTime(0, now + 0.05);
   s.stream?.getTracks().forEach((t) => t.stop());
   setTimeout(() => s.ctx.close(), 100);
+}
+
+// Nothing that looks like a detection may stay next to a "cannot hear" message.
+function fail(message) {
+  stop(message);
+  show('failed', message);
 }
 
 function play(s, node, at, seconds) {
@@ -60,6 +95,13 @@ function record(s, length) {
 
 async function start() {
   stop();
+  if (DEMO) {
+    session = { demo: true, fs: 48000, fc: 19000, passed: 'Simulated signal: no mic and no sound.' };
+    show('running');
+    startMode(session);
+    return;
+  }
+  show('testing', 'Waiting for the mic.');
   const s = session = { ctx: new AudioContext({ sampleRate: 48000 }) };
   s.out = s.ctx.createGain();
   s.out.connect(s.ctx.destination);
@@ -69,11 +111,11 @@ async function start() {
     });
     if (session !== s) return stream.getTracks().forEach((t) => t.stop());
     s.stream = stream;
-    const fs = s.ctx.sampleRate;
+    const fs = s.fs = s.ctx.sampleRate;
     // the context is always 48000; a slow mic (a Bluetooth headset, say) is only visible on its track
     const micRate = stream.getAudioTracks()[0].getSettings().sampleRate;
     if (micRate < 44100) {
-      return stop(`The mic records at ${micRate} Hz, so it cannot hear tones above ${micRate / 2} Hz. `
+      return fail(`The mic records at ${micRate} Hz, so it cannot hear tones above ${micRate / 2} Hz. `
         + 'Pick another mic or set this one to 48000 Hz, then press Start again.');
     }
     await s.ctx.audioWorklet.addModule('worklet.js');
@@ -88,6 +130,8 @@ async function start() {
     const forced = ['echoCancellation', 'noiseSuppression', 'autoGainControl'].filter((k) => settings[k]);
     s.warning = forced.length ? ` The browser kept ${forced.join(', ')} on, which can remove the tone.` : '';
 
+    show('testing', 'Self-test: stay quiet for a few seconds.');
+    $('progress').hidden = false;
     say(`Self-test: stay quiet for a few seconds.${s.warning}`);
     await record(s, Math.round(0.3 * fs));
     if (session !== s) return;
@@ -101,23 +145,26 @@ async function start() {
     const result = pickCarrier(data, fs, SWEEP, fs);
     const snr = Math.round(result.snrDb);
     if (!result.ok) {
-      return stop(`The mic can't hear the tone (${snr} dB over the noise, ${MIN_SNR_DB} needed). `
+      return fail(`The mic can't hear the tone (${snr} dB over the noise, ${MIN_SNR_DB} needed). `
         + `Turn off audio enhancements and raise the volume, then press Start again.${s.warning}`);
     }
     s.fc = result.freq;
     s.passed = `Self-test passed: ${(s.fc / 1000).toFixed(1)} kHz, ${snr} dB over the noise, ${fs} Hz audio.${s.warning}`;
+    show('running');
     startMode(s);
   } catch (err) {
-    if (session === s) stop(`Could not start: ${err.message}`);
+    if (session === s) fail(`Could not start: ${err.message}`);
   }
 }
 
 function startMode(s) {
   silence(s);
-  const fs = s.ctx.sampleRate, name = mode();
+  clearScene();
+  clearInterval(s.timer);
+  const fs = s.fs, name = mode();
   s.mode = name;
   s.rangeStatus = null;
-  s.lost = false;
+  s.deaf = 0;
   // ignore the first second: the new sound has not reached the mic yet
   s.skip = fs;
   s.raw = new Float32Array(0);
@@ -128,12 +175,26 @@ function startMode(s) {
   s.segment = new Float32Array(RANGE_PERIOD);
   s.fill = 0;
   s.range = null;
-  const c = canvas(name), g = c.getContext('2d');
-  g.clearRect(0, 0, c.width, c.height);
+  if (name === 'range') s.tx = makeChirp(fs);
+  say(`${s.passed} Keep still for a moment.`);
+
+  if (s.demo) {
+    const next = simulate(name, fs, s.fc), t0 = performance.now();
+    let sent = 0;
+    s.timer = setInterval(() => {
+      const want = (performance.now() - t0) / 1000 * fs;
+      sent = Math.max(sent, want - fs); // after a stall, skip rather than replay
+      while (session === s && sent < want) {
+        const chunk = next();
+        sent += chunk.length;
+        onChunk(s, [chunk]);
+      }
+    }, 20);
+    return;
+  }
 
   let node;
   if (name === 'range') {
-    s.tx = makeChirp(fs);
     const buffer = s.ctx.createBuffer(1, s.tx.length, fs);
     buffer.copyToChannel(s.tx, 0);
     node = new AudioBufferSourceNode(s.ctx, { buffer, loop: true });
@@ -141,11 +202,10 @@ function startMode(s) {
     node = new OscillatorNode(s.ctx, { frequency: s.fc });
   }
   s.sound = { node, gain: play(s, node, s.ctx.currentTime) };
-  say(`${s.passed} Keep still for a moment.`);
 }
 
 function diagnose(s, channels) {
-  const fs = s.ctx.sampleRate;
+  const fs = s.fs;
   s.stereo ??= channels.map(() => []);
   if (s.stereo.length !== channels.length) s.stereo = channels.map(() => []);
   channels.forEach((c, i) => s.stereo[i].push(...c));
@@ -173,29 +233,17 @@ function onChunk(s, channels) {
     return;
   }
   if (!s.mode) return;
-  diagnose(s, channels);
+  if (!s.demo) diagnose(s, channels);
   if (s.skip > 0) { s.skip -= x.length; return; }
   if (s.mode === 'range') onRange(s, x);
   else onTone(s, x);
-}
-
-function scroll(c, step) {
-  const g = c.getContext('2d');
-  g.drawImage(c, -step, 0);
-  g.clearRect(c.width - step, 0, step, c.height);
-  return g;
-}
-
-function dot(g, x, y, excessDb) {
-  g.fillStyle = `rgba(255,255,255,${Math.min(1, 0.25 + excessDb / 30)})`;
-  g.fillRect(x, y - 1.5, 3, 3);
 }
 
 function onTone(s, x) {
   const raw = new Float32Array(s.raw.length + x.length);
   raw.set(s.raw);
   raw.set(x, s.raw.length);
-  const bb = demodulate(raw, s.ctx.sampleRate, s.fc, s.n0);
+  const bb = demodulate(raw, s.fs, s.fc, s.n0);
   s.raw = raw.slice(bb.consumed);
   s.n0 += bb.consumed;
   s.re.push(...bb.re);
@@ -213,7 +261,7 @@ function onTone(s, x) {
       }
     }
   }
-  while (s.re.length >= 256) {
+  while (session === s && s.re.length >= 256) {
     onFrame(s, dopplerFrame(s.re.slice(0, 256), s.im.slice(0, 256), bb.rate, s.fc, s.calib && s.frames >= 64 ? s.calib : null), bb.rate);
     s.re.splice(0, 32);
     s.im.splice(0, 32);
@@ -222,14 +270,9 @@ function onTone(s, x) {
 
 function onFrame(s, frame, rate) {
   if (frame.carrierDb < DOPPLER.minCarrierDb) {
-    s.slow = { re: [], im: [], r: 0, i: 0, n: 0, fresh: 0 };
-    say("The mic can't hear the tone any more. Raise the volume, then press Start again.");
-    s.lost = true;
-    if (s.mode === 'doppler') scroll(canvas('doppler'), 3);
-    else canvas('breathing').getContext('2d').clearRect(0, 0, 900, 400);
+    fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
     return;
   }
-  if (s.lost) { s.lost = false; say(s.passed); }
   if (s.mode === 'doppler') {
     // the first frames after the settle time measure the still room, bin by bin
     if (s.frames++ < 64) {
@@ -237,13 +280,7 @@ function onFrame(s, frame, rate) {
       if (s.frames === 64) say(`${s.passed} Ready: wave or push your hand.`);
       return;
     }
-    const c = canvas('doppler'), g = scroll(c, 3);
-    const vmax = DOPPLER.maxHz * C / (2 * s.fc);
-    g.fillStyle = '#444';
-    g.fillRect(c.width - 3, c.height / 2, 3, 1);
-    for (const h of frame.hits) dot(g, c.width - 3, c.height / 2 * (1 - h.velocity / vmax), h.excessDb);
-    $('doppler-caption').textContent = `Velocity over time, top ${vmax.toFixed(1)} m/s toward the laptop, `
-      + `bottom ${vmax.toFixed(1)} m/s away. Slower than about ${(DOPPLER.guardHz * C / (2 * s.fc)).toFixed(2)} m/s does not show.`;
+    if (frame.hits.length) spawnDoppler(frame.hits);
     return;
   }
   const slow = s.slow;
@@ -251,21 +288,16 @@ function onFrame(s, frame, rate) {
   slow.fresh = 0;
   const extra = slow.re.length - 600;
   if (extra > 0) { slow.re.splice(0, extra); slow.im.splice(0, extra); }
-  drawBreathing(s, breathing(slow.re, slow.im, rate / 50), slow.re.length / (rate / 50));
-}
-
-function drawBreathing(s, result, seconds) {
-  const c = canvas('breathing'), g = c.getContext('2d');
-  g.clearRect(0, 0, c.width, c.height);
+  const result = breathing(slow.re, slow.im, rate / 50);
   if (result.bpm === null) {
+    strand = null;
     say(result.reason === 'collecting'
-      ? `${s.passed} Collecting: ${Math.floor(seconds)} of 20 seconds. Sit still.`
+      ? `${s.passed} Collecting: ${Math.floor(slow.re.length / (rate / 50))} of 20 seconds. Sit still.`
       : `${s.passed} No breathing figure: ${result.reason}.`);
     return;
   }
-  say(`${s.passed} ${result.bpm.toFixed(0)} breaths per minute.`);
-  const top = Math.max(...result.wave.map(Math.abs));
-  result.wave.forEach((v, i) => dot(g, i / 600 * c.width, c.height / 2 * (1 - 0.9 * v / top), 30));
+  strand = { wave: result.wave, top: Math.max(...result.wave.map(Math.abs)), bpm: result.bpm };
+  say(`${s.passed} Breathing figure ready.`);
 }
 
 function onRange(s, x) {
@@ -276,10 +308,11 @@ function onRange(s, x) {
     i += take;
     if (s.fill < RANGE_PERIOD) return;
     s.fill = 0;
-    const r = rangeStep(s.range, s.segment, s.tx, s.ctx.sampleRate, DIRECT_PATH_M);
+    const r = rangeStep(s.range, s.segment, s.tx, s.fs, DIRECT_PATH_M);
     s.range = r.state;
     if (r.status !== s.rangeStatus) {
       s.rangeStatus = r.status;
+      if (r.status !== 'live') clearScene();
       say(`${s.passed} ${{
         'no-signal': "Range: the mic can't pick out the chirp. Raise the volume.",
         locking: 'Range: finding the direct sound from the speakers.',
@@ -287,20 +320,228 @@ function onRange(s, x) {
         live: `Range: ready, ${RANGE.min} to ${RANGE.max} m. Move your hand.`,
       }[r.status]}`);
     }
-    const c = canvas('range'), g = scroll(c, 3);
-    for (const h of r.hits) dot(g, c.width - 3, c.height * (1 - h.range / RANGE.max), h.excessDb);
+    // one bad period is a clap; two seconds of them is a chirp nobody can hear
+    s.deaf = r.status === 'no-signal' ? s.deaf + 1 : 0;
+    if (s.deaf > 47) {
+      fail("The mic can't pick out the chirp. Raise the volume, then press Start again.");
+      return;
+    }
+    if (r.hits.length) spawnRange(r.hits);
   }
 }
 
+// ---- The screen. A dot exists only because dsp.js returned a hit; the breathing strand only because it returned a wave. ----
+
+const POOL = 600;
+const TAU = 2 * Math.PI;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+let dots = [];
+let last = null; // newest strongest hit, for the readout
+let strand = null;
+
+function clearScene() {
+  dots = [];
+  last = strand = null;
+}
+
+const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(TAU * Math.random());
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const degrees = (d) => d * Math.PI / 180;
+const twinkle = () => ({ period: 1.3 + 1.8 * Math.random(), phase: TAU * Math.random() });
+
+function spawn(dot) {
+  if (dots.length >= POOL) return;
+  const bright = Math.random() < 0.06;
+  dots.push({
+    born: performance.now(), bright,
+    size: bright ? 3 : 0.8 + 1.4 * Math.random() ** 2,
+    color: '#fff', velocity: 0, fadeIn: 180, hold: 400 + 800 * Math.random(), fadeOut: 900,
+    ...twinkle(), ...dot,
+  });
+}
+
+const strength = (excessDb) => clamp(0.25 + excessDb / 30, 0.25, 1);
+
+// The distance is measured; the sideways angle is decoration, kept centred so it never suggests a bearing.
+function spawnRange(hits) {
+  last = { t: performance.now(), range: hits[0].range };
+  for (const h of hits.slice(0, 3)) {
+    for (let j = clamp(Math.round(h.excessDb / 3), 1, 10); j > 0; j--) {
+      spawn({
+        r: clamp(h.range + 0.03 * gauss(), RANGE.min, RANGE.max),
+        angle: clamp(degrees(14) * gauss(), -degrees(35), degrees(35)),
+        alpha: strength(h.excessDb),
+      });
+    }
+  }
+}
+
+// Only the speed is measured; where a dot starts is decoration.
+function spawnDoppler(hits) {
+  const top = hits.reduce((a, b) => (b.excessDb > a.excessDb ? b : a));
+  last = { t: performance.now(), velocity: top.velocity };
+  for (const h of hits) {
+    for (let j = h.excessDb > 10 ? 2 : 1; j > 0; j--) {
+      spawn({
+        r: 0.2 + 1.2 * Math.random(),
+        angle: degrees(18) * gauss(),
+        alpha: strength(h.excessDb),
+        velocity: h.velocity,
+        color: h.velocity > 0 ? '#bcd8ff' : '#ffd2b0',
+        fadeIn: 120, hold: 300, fadeOut: 300,
+      });
+    }
+  }
+}
+
+// Fixed per sample, so the strand does not boil on each redraw.
+const STRAND = Array.from({ length: 600 }, () => [0, 1, 2, 3].map((j) => ({ dy: j ? 7 * gauss() : 0, ...twinkle() })));
+
+const g = $('cloud').getContext('2d');
+
+function paint(x, y, size, alpha, color = '#fff', halo = false) {
+  g.fillStyle = color;
+  g.globalAlpha = Math.min(1, alpha);
+  g.beginPath();
+  g.arc(x, y, size, 0, TAU);
+  g.fill();
+  if (!halo) return;
+  g.globalAlpha = Math.min(1, alpha) * 0.12;
+  g.beginPath();
+  g.arc(x, y, 9, 0, TAU);
+  g.fill();
+}
+
+const shimmer = (d, now) => (calm.matches ? 1 : 1 + 0.25 * Math.sin(TAU * now / 1000 / d.period + d.phase));
+
+function drawStage(name, o, scale, width) {
+  g.lineWidth = 1;
+  g.strokeStyle = g.fillStyle = '#fff';
+  g.globalAlpha = view === 'failed' ? 0.04 : name === 'doppler' ? 0.05 : 0.08;
+  for (const metres of [0.5, 1, 1.5]) {
+    g.beginPath();
+    g.arc(o.x, o.y, metres * scale, Math.PI, TAU);
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+  g.font = '12px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace';
+  g.fillStyle = '#9a9a9a';
+  if (name === 'range' && view === 'running') {
+    g.textAlign = 'right';
+    for (const metres of [0.5, 1, 1.5]) {
+      // the arc's right end, or where it leaves a narrow screen
+      const r = metres * scale, dx = Math.min(r, width / 2 - 4);
+      g.fillText(`${metres} m`, o.x + dx, o.y - Math.sqrt(r * r - dx * dx) - 4);
+    }
+  }
+  g.fillRect(o.x - 14, o.y, 28, 1);
+  g.textAlign = 'center';
+  g.fillText('laptop', o.x, o.y + 18);
+  paint(o.x, o.y, 3, 1);
+}
+
+function drawDots(now, o, scale) {
+  const still = calm.matches;
+  dots = dots.filter((d) => now - d.born < (still ? 150 + d.hold + 150 : d.fadeIn + d.hold + d.fadeOut));
+  for (const d of dots) {
+    const age = now - d.born, fadeIn = still ? 150 : d.fadeIn, fadeOut = still ? 150 : d.fadeOut;
+    const out = clamp((age - fadeIn - d.hold) / fadeOut, 0, 1);
+    const alpha = d.alpha * Math.min(1, age / fadeIn) * (1 - out) ** 2 * shimmer(d, now);
+    // Doppler dots travel along their ray at the measured speed: toward the laptop when approaching
+    const r = d.r - (still ? 0 : d.velocity * age / 1000);
+    if (r < 0 || alpha <= 0) continue;
+    const sin = Math.sin(d.angle), cos = Math.cos(d.angle);
+    const x = o.x + scale * r * sin, y = o.y - scale * r * cos;
+    paint(x, y, d.size, alpha, d.color, d.bright);
+    if (d.velocity && !still) {
+      const back = scale * d.velocity * 0.06;
+      g.globalAlpha = Math.min(1, alpha) * 0.4;
+      g.strokeStyle = d.color;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + back * sin, y - back * cos);
+      g.stroke();
+    }
+  }
+}
+
+function drawStrand(now, width, top, height) {
+  if (!strand) return;
+  const mid = top + height / 2, amp = 0.18 * height, n = strand.wave.length;
+  strand.wave.forEach((v, i) => {
+    const x = 24 + i / 600 * (width - 48), y = mid - 0.9 * v / strand.top * amp;
+    const fresh = clamp((i - 0.9 * n) / (0.1 * n), 0, 1);
+    STRAND[i].forEach((d, j) => {
+      const alpha = j ? 0.35 : 0.9 + 0.1 * fresh;
+      paint(x, y + d.dy, j ? 0.8 : 1.4, alpha * shimmer(d, now), '#fff', !j && i === n - 1);
+    });
+  });
+}
+
+function readout(label, value = '\u2014', unit = '') {
+  setText('r-label', label);
+  setText('r-value', value);
+  setText('r-unit', unit);
+}
+
+function updateReadout(s, now) {
+  if (s.mode === 'range') {
+    if (last && now - last.t < 500) readout('Range', `\u2248 ${(Math.round(last.range * 20) / 20).toFixed(2)}`, 'm');
+    else readout(s.rangeStatus === 'live' ? 'No echo' : 'Range');
+  } else if (s.mode === 'doppler') {
+    if (s.frames < 64) readout('Learning the room');
+    else if (last && now - last.t < 300) readout(last.velocity > 0 ? 'Toward' : 'Away', Math.abs(last.velocity).toFixed(1), 'm/s');
+    else readout('Still');
+  } else {
+    readout('Breaths per minute', strand ? strand.bpm.toFixed(0) : undefined);
+  }
+}
+
+function note(name) {
+  return {
+    range: 'Only distance is measured. The sideways spread of the dots is decoration: this sonar cannot tell direction or shape.',
+    doppler: 'Only speed, toward or away, is measured. Where the dots sit is decoration. Slower than about '
+      + `${(DOPPLER.guardHz * C / (2 * (session?.fc ?? 19000))).toFixed(1)} m/s does not show.`,
+    breathing: 'Chest movement over the last 30 seconds, not to scale. The scatter round the line is decoration.',
+  }[name];
+}
+
+function draw(now) {
+  requestAnimationFrame(draw);
+  const c = $('cloud'), width = c.clientWidth, height = c.clientHeight, ratio = Math.min(devicePixelRatio, 2);
+  if (c.width !== Math.round(width * ratio) || c.height !== Math.round(height * ratio)) {
+    c.width = Math.round(width * ratio);
+    c.height = Math.round(height * ratio);
+  }
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  g.globalCompositeOperation = 'source-over';
+  g.globalAlpha = 1;
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, width, height);
+  g.globalCompositeOperation = 'lighter';
+
+  const narrow = width <= 600, bottom = narrow ? 176 : 96, top = narrow ? 104 : 128;
+  const o = { x: width / 2, y: height - bottom };
+  const scale = Math.max(0, Math.min((height - bottom - top) / 1.5, (width / 2 - 16) / 0.7));
+  const name = mode();
+  if (name !== 'breathing') drawStage(name, o, scale, width);
+  if (view !== 'running') return;
+  drawDots(now, o, scale);
+  drawStrand(now, width, top, height - top - bottom);
+  updateReadout(session, now);
+  setText('note', note(name));
+}
+
+$('tag').hidden = !DEMO;
 $('start').addEventListener('click', start);
+$('stop').addEventListener('click', () => stop('Stopped.'));
 for (const radio of document.querySelectorAll('input[name=mode]')) {
   radio.addEventListener('change', () => {
-    for (const name of ['doppler', 'breathing', 'range']) $(name).hidden = name !== mode();
-    if (session?.mode) {
-      startMode(session);
-    }
+    if (session?.mode) startMode(session);
   });
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && session) stop('Stopped because the page was hidden. Press Start again.');
+  if (document.hidden && session) fail('Stopped because the page was hidden. Press Start again.');
 });
+show('idle');
+requestAnimationFrame(draw);
