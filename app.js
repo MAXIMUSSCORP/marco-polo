@@ -1,6 +1,6 @@
 import {
   C, RANGE, RANGE_PERIOD, DOPPLER, MIN_SNR_DB, demodulate, dopplerFrame, breathing,
-  makeChirp, rangeStep, tonePower, pickCarrier,
+  makeChirp, rangeStep, tonePower, pickCarrier, interChannel,
 } from './dsp.js';
 import { simulate } from './demo.js';
 
@@ -132,6 +132,7 @@ async function start() {
     s.mic = mic;
 
     const settings = stream.getAudioTracks()[0].getSettings();
+    s.track = { ...settings };
     const forced = ['echoCancellation', 'noiseSuppression', 'autoGainControl'].filter((k) => settings[k]);
     s.warning = forced.length ? ` The browser kept ${forced.join(', ')} on, which can remove the tone.` : '';
 
@@ -169,6 +170,7 @@ function startMode(s) {
   clearInterval(s.timer);
   const fs = s.fs, name = mode();
   s.mode = name;
+  s.trace = null; // a trace belongs to one mode and one carrier
   s.rangeStatus = null;
   s.deaf = 0;
   // ignore the first second: the new sound has not reached the mic yet
@@ -242,10 +244,11 @@ function onChunk(s, channels) {
   if (!s.demo) diagnose(s, channels);
   if (s.skip > 0) { s.skip -= x.length; return; }
   if (s.mode === 'range') onRange(s, x);
-  else onTone(s, x);
+  else onTone(s, x, channels[1]);
 }
 
-function onTone(s, x) {
+function onTone(s, x, y) {
+  const pos = s.n0 + s.raw.length, n0 = s.n0;
   const raw = new Float32Array(s.raw.length + x.length);
   raw.set(s.raw);
   raw.set(x, s.raw.length);
@@ -254,6 +257,7 @@ function onTone(s, x) {
   s.n0 += bb.consumed;
   s.re.push(...bb.re);
   s.im.push(...bb.im);
+  if (s.trace?.state === 'recording') traceChunk(s, bb, n0, pos, y);
   if (s.mode === 'breathing') {
     const slow = s.slow;
     for (let i = 0; i < bb.re.length; i++) {
@@ -275,6 +279,7 @@ function onTone(s, x) {
 }
 
 function onFrame(s, frame, rate) {
+  traceFrame(s, frame);
   s.deaf = frame.carrierDb < DOPPLER.minCarrierDb ? s.deaf + 1 : 0;
   if (s.deaf) {
     // a frame is 32 ms, so 60 frames is about 2 s of silence on the tone
@@ -297,6 +302,9 @@ function onFrame(s, frame, rate) {
   const extra = slow.re.length - 600;
   if (extra > 0) { slow.re.splice(0, extra); slow.im.splice(0, extra); }
   const result = breathing(slow.re, slow.im, rate / 50);
+  if (s.trace?.state === 'recording') {
+    s.trace.breaths.push({ t: traceTime(s.trace), bpm: result.bpm, reason: result.reason, seconds: slow.re.length / (rate / 50) });
+  }
   if (result.bpm === null) {
     strand = null;
     say(result.reason === 'collecting'
@@ -336,6 +344,97 @@ function onRange(s, x) {
     }
     if (r.hits.length) spawnRange(r.hits);
   }
+}
+
+// ---- Diagnostic trace: both mic channels as complex baseband, recorded on request, saved only on a click. ----
+
+const TRACE_SECONDS = 30;
+const traceTime = (t) => t.ch[0].re.length / t.rate;
+
+function startTrace(s) {
+  const decim = Math.round(s.fs / 1000);
+  // first baseband sample that exists for both channels; channel 1 starts on a multiple of decim like channel 0
+  const start = Math.ceil((s.n0 + s.raw.length) / decim) * decim;
+  s.trace = {
+    state: 'recording', began: new Date().toISOString(), decim, start, n1: start, raw1: new Float32Array(0), rate: s.fs / decim,
+    ch: [{ re: [], im: [] }, { re: [], im: [] }], frames: [], breaths: [], levels: [], live: 'Recording.', liveAt: 0, mono: false,
+  };
+}
+
+// bb: this chunk's channel 0 baseband, whose first sample sits at absolute sample n0 (chunk starts at pos); y: channel 1 samples.
+function traceChunk(s, bb, n0, pos, y) {
+  const t = s.trace;
+  for (let k = 0; k < bb.re.length; k++) {
+    if (n0 + k * t.decim >= t.start) { t.ch[0].re.push(bb.re[k]); t.ch[0].im.push(bb.im[k]); }
+  }
+  if (y) {
+    const from = Math.min(y.length, Math.max(0, t.start - pos));
+    const raw = new Float32Array(t.raw1.length + y.length - from);
+    raw.set(t.raw1);
+    raw.set(y.subarray(from), t.raw1.length);
+    const b = demodulate(raw, s.fs, s.fc, t.n1);
+    t.raw1 = raw.slice(b.consumed);
+    t.n1 += b.consumed;
+    for (let k = 0; k < b.re.length; k++) { t.ch[1].re.push(b.re[k]); t.ch[1].im.push(b.im[k]); }
+  } else t.mono = true;
+
+  const n = Math.min(t.ch[0].re.length, t.mono ? Infinity : t.ch[1].re.length);
+  const now = performance.now();
+  if (t.mono) t.live = 'Recording: the mic gives one channel only, so there is no left and right.';
+  else if (n >= 64 && now - t.liveAt > 250) {
+    t.liveAt = now;
+    const w = Math.min(n, 256), tail = (c, k) => t.ch[c][k].slice(n - w, n);
+    const r = interChannel(tail(0, 're'), tail(0, 'im'), tail(1, 're'), tail(1, 'im'));
+    t.levels.push({ t: n / t.rate, ...r });
+    t.live = `Recording ${Math.floor(n / t.rate)} of ${TRACE_SECONDS} s. ch0 vs ch1, echo: ${r.levelDb.toFixed(1)} dB, `
+      + `${Math.round(r.phase * 180 / Math.PI)} deg (coherence ${r.coherence.toFixed(2)}). Carrier: `
+      + `${r.carrierLevelDb.toFixed(1)} dB, ${Math.round(r.carrierPhase * 180 / Math.PI)} deg.`;
+  }
+  if (n >= TRACE_SECONDS * t.rate) {
+    t.state = 'done';
+    t.ch.forEach((c) => { if (c.re.length > n) c.re.length = c.im.length = n; });
+  }
+}
+
+function traceFrame(s, frame) {
+  const t = s.trace;
+  if (t?.state !== 'recording') return;
+  const top = frame.hits.reduce((a, b) => (!a || b.excessDb > a.excessDb ? b : a), null);
+  t.frames.push({
+    t: traceTime(t), carrierDb: frame.carrierDb, hits: frame.hits.length,
+    velocity: top?.velocity ?? null, dopplerHz: top ? top.velocity * 2 * s.fc / C : null, excessDb: top?.excessDb ?? null,
+    calibrated: s.mode === 'doppler' ? s.frames >= 64 : null,
+  });
+}
+
+function saveTrace(s) {
+  const t = s.trace;
+  if (t?.state !== 'done') return;
+  const channels = t.mono ? [t.ch[0]] : t.ch;
+  const body = {
+    format: 'sonar-trace-1', mode: s.mode, startedAt: t.began, carrierHz: s.fc, sampleRate: s.fs, basebandRate: t.rate,
+    selfTest: s.passed, track: s.track, userAgent: navigator.userAgent,
+    note: 'channels[i] is mic channel i, complex baseband (re, im) at carrierHz. levels[].phase = arg(ch0 . conj(ch1)) of the moving echo.',
+    channels, frames: t.frames, breathing: t.breaths, levels: t.levels,
+  };
+  // every number to 5 significant digits
+  const text = JSON.stringify(body, (k, v) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toPrecision(5)) : v));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.download = `sonar-trace-${s.mode}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function syncTrace(s) {
+  const t = s?.trace;
+  const on = view === 'running' && !DEMO && !!s && (s.mode === 'doppler' || s.mode === 'breathing');
+  $('trace').hidden = !on;
+  if (!on) return;
+  $('rec').hidden = t?.state === 'recording';
+  $('rec').textContent = t ? 'Record again' : `Record ${TRACE_SECONDS} s`;
+  $('save').hidden = t?.state !== 'done';
+  setText('rec-line', t ? (t.state === 'done' ? 'Recorded. Save the trace to a file.' : t.live) : '');
 }
 
 // ---- The screen. A dot exists only because dsp.js returned a hit; the breathing strand only because it returned a wave. ----
@@ -544,6 +643,7 @@ function draw(now) {
   const scale = Math.max(0, Math.min((height - bottom - top) / 1.5, (width / 2 - 16) / 0.7));
   const name = mode();
   if (name !== 'breathing') drawStage(name, o, scale, width);
+  syncTrace(session);
   if (view !== 'running') return;
   drawDots(now, o, scale, width);
   drawStrand(now, width, top, height - top - bottom);
@@ -554,6 +654,8 @@ function draw(now) {
 $('tag').hidden = !DEMO;
 $('start').addEventListener('click', start);
 $('stop').addEventListener('click', () => stop('Stopped.'));
+$('rec').addEventListener('click', () => { if (session?.mode && !DEMO) startTrace(session); });
+$('save').addEventListener('click', () => saveTrace(session));
 for (const radio of document.querySelectorAll('input[name=mode]')) {
   radio.addEventListener('change', () => {
     if (session?.mode) startMode(session);

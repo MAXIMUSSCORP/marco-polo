@@ -128,6 +128,32 @@ export function dopplerFrame(re, im, rate, fc, calib = null) {
   return { power, hits, carrierDb };
 }
 
+// Channel a against channel b, same-length baseband from the same carrier. Phase is arg(a . conj(b)), wrapped
+// to (-pi, pi]: positive means a leads. The mean is the still sound (direct tone, still walls); what is left
+// is the moving echo. coherence near 1 means one source dominates, so the echo phase means something.
+// With mics several cm apart the phase wraps (half a wavelength at 19 kHz is 9 mm), so it is not a bearing yet.
+export function interChannel(aRe, aIm, bRe, bIm) {
+  const n = Math.min(aRe.length, aIm.length, bRe.length, bIm.length);
+  if (n < 2) return null;
+  let ar = 0, ai = 0, br = 0, bi = 0;
+  for (let i = 0; i < n; i++) { ar += aRe[i]; ai += aIm[i]; br += bRe[i]; bi += bIm[i]; }
+  ar /= n; ai /= n; br /= n; bi /= n;
+  let pa = 0, pb = 0, cr = 0, ci = 0;
+  for (let i = 0; i < n; i++) {
+    const xr = aRe[i] - ar, xi = aIm[i] - ai, yr = bRe[i] - br, yi = bIm[i] - bi;
+    pa += xr * xr + xi * xi; pb += yr * yr + yi * yi;
+    cr += xr * yr + xi * yi; ci += xi * yr - xr * yi;
+  }
+  const tiny = 1e-30;
+  return {
+    levelDb: db((pa + tiny) / (pb + tiny)),
+    phase: Math.atan2(ci, cr),
+    coherence: (cr * cr + ci * ci) / (pa * pb + tiny),
+    carrierLevelDb: db(((ar * ar + ai * ai) + tiny) / ((br * br + bi * bi) + tiny)),
+    carrierPhase: Math.atan2(ai * br - ar * bi, ar * br + ai * bi),
+  };
+}
+
 // Algebraic (Kasa) circle fit, in coordinates centred on the mean.
 function fitCircle(u, v) {
   let suu = 0, svv = 0, suv = 0, a = 0, b = 0;

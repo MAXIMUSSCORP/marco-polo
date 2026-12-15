@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  C, RANGE_PERIOD, fft, demodulate, unwrap, dopplerFrame, breathing,
+  C, RANGE_PERIOD, fft, demodulate, unwrap, dopplerFrame, breathing, interChannel,
   makeChirp, matchedFilter, rangeStep, pickCarrier,
 } from './dsp.js';
 
@@ -278,4 +278,38 @@ test('self-test never picks a carrier above 20 kHz unless that limit is raised',
   assert.ok(r.ok);
   assert.equal(r.freq, 20000);
   assert.equal(pickCarrier(sweep(gains, 0.1), FS, FREQS, FS, 20500).freq, 20500);
+});
+
+// Two mics: the same still direct tone and the same moving echo, the second mic with its own phase and gain.
+function twoMics({ echoPhase, directPhase, gain, doppler = 40, seconds = 2 }) {
+  const g = rng(5), a = new Float32Array(seconds * FS), b = new Float32Array(seconds * FS);
+  for (let n = 0; n < a.length; n++) {
+    const w = TAU * FC * n / FS, e = TAU * doppler * n / FS;
+    a[n] = LEAK * Math.cos(w) + ECHO * Math.cos(w + e) + NOISE * g();
+    b[n] = LEAK * 0.8 * Math.cos(w - directPhase) + gain * ECHO * Math.cos(w + e - echoPhase) + NOISE * g();
+  }
+  return [demodulate(a, FS, FC), demodulate(b, FS, FC)];
+}
+
+test('interChannel: recovers the echo phase, level and the direct tone phase of two mics', () => {
+  const [a, b] = twoMics({ echoPhase: 1.0, directPhase: -0.4, gain: 0.5 });
+  const r = interChannel(a.re, a.im, b.re, b.im);
+  assert.ok(Math.abs(r.phase - 1.0) < 0.05, `phase ${r.phase}`);
+  assert.ok(Math.abs(r.levelDb - 6.02) < 0.5, `level ${r.levelDb}`);
+  assert.ok(r.coherence > 0.95);
+  assert.ok(Math.abs(r.carrierPhase + 0.4) < 0.01, `carrier phase ${r.carrierPhase}`);
+  assert.ok(Math.abs(r.carrierLevelDb - 20 * Math.log10(1 / 0.8)) < 0.1);
+});
+
+test('interChannel: phase wraps into (-pi, pi] and swapping the channels flips its sign', () => {
+  const [a, b] = twoMics({ echoPhase: 3.0 + 0.6, directPhase: 0, gain: 1 }); // 3.6 rad is -2.68 wrapped
+  const r = interChannel(a.re, a.im, b.re, b.im), s = interChannel(b.re, b.im, a.re, a.im);
+  assert.ok(Math.abs(r.phase - (3.6 - TAU)) < 0.05, `phase ${r.phase}`);
+  assert.ok(Math.abs(s.phase + r.phase) < 1e-9 && Math.abs(s.levelDb + r.levelDb) < 1e-9);
+});
+
+test('interChannel: unrelated noise on the two mics has no coherence; too little data gives null', () => {
+  const g = rng(9), n = 1000, x = () => Float64Array.from({ length: n }, g);
+  assert.ok(interChannel(x(), x(), x(), x()).coherence < 0.05);
+  assert.equal(interChannel(new Float64Array(1), new Float64Array(1), new Float64Array(1), new Float64Array(1)), null);
 });
