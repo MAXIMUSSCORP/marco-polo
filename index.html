@@ -8,7 +8,7 @@
   :root { color-scheme: dark; --grey: #a6a6a6; --mono: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; }
   body { margin: 0; overflow: hidden; background: #000; color: #fff; font: 15px/1.45 system-ui, sans-serif; }
   [hidden] { display: none !important; }
-  p, h1 { margin: 0; }
+  p, h1, h2 { margin: 0; }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
 
   button, fieldset label { font: 14px/1 var(--mono); display: flex; align-items: center; justify-content: center; min-height: 36px; padding: 0 16px; cursor: pointer; transition: background 120ms, color 120ms, transform 120ms; }
@@ -18,7 +18,7 @@
   button:focus-visible, fieldset label:has(:focus-visible) { outline: 2px solid #fff; outline-offset: 2px; }
 
   fieldset { position: fixed; top: 24px; left: 24px; margin: 0; padding: 0; display: flex; border: 1px solid rgba(255,255,255,.3); border-radius: 2px; }
-  fieldset label { position: relative; }
+  fieldset label { position: relative; min-height: 44px; min-width: 72px; box-sizing: border-box; }
   fieldset label:has(:checked) { background: #fff; color: #000; }
   fieldset input { position: absolute; opacity: 0; margin: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }
   #stop { position: fixed; top: 24px; right: 24px; }
@@ -30,13 +30,27 @@
   @keyframes fill { from { transform: scaleX(0); } }
 
   #readout { position: fixed; top: 56px; left: 0; right: 0; text-align: center; font-family: var(--mono); font-variant-numeric: tabular-nums; pointer-events: none; }
-  #r-label, #r-unit { color: var(--grey); }
-  #r-label { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; }
+  #r-label, #r-unit, .lab, .unit { color: var(--grey); }
+  #r-label, .lab { font-size: 13px; letter-spacing: .08em; text-transform: uppercase; }
   #r-value { font-size: 72px; font-weight: 500; line-height: 1.1; }
   #r-unit { font-size: 28px; margin-left: 4px; }
+  #room, #r-state, .state { font: 13px/1.45 var(--mono); color: var(--grey); pointer-events: none; }
+  #room { position: fixed; top: 154px; left: 0; right: 0; text-align: center; }
+  #r-state { text-align: center; }
 
-  #note { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); width: min(64ch, 100vw - 32px); text-align: center; }
-  #status { position: fixed; left: 24px; bottom: 16px; max-width: 40ch; }
+  /* All: three panels, each with its own heading line, value and state line; JS puts them where the layout says */
+  #p-doppler, #p-breathing { position: fixed; font-family: var(--mono); font-variant-numeric: tabular-nums; pointer-events: none; }
+  .val { font-size: 32px; font-weight: 500; line-height: 1.1; }
+  .unit { font-size: 18px; margin-left: 4px; }
+  .state { position: absolute; left: 0; right: 0; }
+  body[data-mode=all] #p-range { position: fixed; text-align: center; pointer-events: none; }
+  body[data-mode=all] #readout { position: static; }
+  body[data-mode=all] #room { position: static; margin-top: 2px; }
+  body[data-mode=all] #r-value { font-size: 56px; }
+  body[data-mode=all] #diag { display: none; }
+
+  #note { position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); width: min(100ch, 100vw - 32px); text-align: center; }
+  #status { position: fixed; left: 24px; bottom: 16px; max-width: 30ch; }
   #diag { position: fixed; right: 40px; bottom: 32px; max-width: 28ch; text-align: right; font: 13px/1.45 var(--mono); color: var(--grey); }
   #trace { position: fixed; top: 72px; right: 24px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 44ch; text-align: right; font: 13px/1.45 var(--mono); color: var(--grey); }
   #trace div { display: flex; gap: 8px; }
@@ -56,15 +70,22 @@
     #stop { top: 16px; right: 16px; min-height: 44px; }
     #panel button { min-height: 44px; }
     #readout { top: 76px; }
+    #room { top: 136px; }
     #r-value { font-size: 40px; }
     #r-unit { font-size: 18px; }
+    body[data-mode=all] #readout, .head { display: flex; justify-content: space-between; align-items: baseline; }
+    body[data-mode=all] #r-value, .val { font-size: 28px; }
+    body[data-mode=all] #r-unit, .unit { font-size: 16px; }
+    body[data-mode=all] #p-range { text-align: left; }
+    body[data-mode=all] #room, body[data-mode=all] #r-state { text-align: center; }
     #panel h1 { font-size: 24px; }
     #bottom { display: flex; flex-direction: column; gap: 6px; position: fixed; left: 16px; right: 16px; bottom: 8px; font-size: 13px; line-height: 1.35; text-align: center; }
     #note, #status, fieldset { position: static; transform: none; width: auto; max-width: none; }
     #note { order: 1; }
     fieldset { order: 2; }
     #status { order: 3; }
-    fieldset label { flex: 1; min-height: 44px; }
+    fieldset { display: flex; }
+    fieldset label { flex: 1; min-width: 0; padding: 0 4px; font-size: 13px; }
     #diag { display: none; }
   }
 
@@ -84,16 +105,32 @@
   <button id="start">Start</button>
 </main>
 <button id="stop" hidden>Stop</button>
-<div id="readout" aria-live="off" hidden>
-  <p id="r-label"></p>
-  <p><span id="r-value"></span><span id="r-unit"></span></p>
-</div>
+<section id="p-range">
+  <h2 class="quiet">Range</h2>
+  <div id="readout" aria-live="off" hidden>
+    <p id="r-label"></p>
+    <p><span id="r-value"></span><span id="r-unit"></span></p>
+  </div>
+  <p id="room" aria-live="off" hidden></p>
+  <p id="r-state" aria-live="off" hidden></p>
+</section>
+<section id="p-doppler" hidden>
+  <h2 class="quiet">Doppler</h2>
+  <div class="head" aria-live="off"><p id="d-label" class="lab"></p><p><span id="d-value" class="val"></span><span id="d-unit" class="unit"></span></p></div>
+  <p id="d-state" class="state" aria-live="off"></p>
+</section>
+<section id="p-breathing" hidden>
+  <h2 class="quiet">Breathing</h2>
+  <div class="head" aria-live="off"><p id="b-label" class="lab"></p><p><span id="b-value" class="val"></span><span id="b-unit" class="unit"></span></p></div>
+  <p id="b-state" class="state" aria-live="off"></p>
+</section>
 <div id="bottom">
   <fieldset>
     <legend class="quiet">Mode</legend>
+    <label><input type="radio" name="mode" value="range" checked>Range</label>
     <label><input type="radio" name="mode" value="doppler">Doppler</label>
     <label><input type="radio" name="mode" value="breathing">Breathing</label>
-    <label><input type="radio" name="mode" value="range" checked>Range</label>
+    <label><input type="radio" name="mode" value="all">All</label>
   </fieldset>
   <p id="note" hidden></p>
   <p id="status" role="status"></p>

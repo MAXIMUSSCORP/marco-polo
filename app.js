@@ -3,12 +3,15 @@ import {
   makeChirp, dualSignal, rangeStep, tonePower, pickCarrier, interChannel,
 } from './dsp.js';
 import { simulate } from './demo.js';
+import {
+  ARC_POOL, STAGE_M, allLayout, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit, metresText, noteText, pickLabels,
+  reconcileArcs, roomLine, roundTo, spacingFactor, stageLayout, stripX,
+} from './view.js';
 
 const LEVEL = 0.2;
 const SWEEP = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 // Limit: speaker-to-mic distance not measured, so ranges read short by up to half of it; set after the tape check.
 const DIRECT_PATH_M = 0;
-const STAGE_M = 1.5; // what the screen draws until the redesign
 
 // The simulated signal runs only when the address asks for it, never as a stand-in for a mic that failed.
 const PARAMS = new URLSearchParams(location.search);
@@ -24,12 +27,7 @@ const IDLE_TEXT = DEMO
 const $ = (id) => document.getElementById(id);
 const setText = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
 const say = (text) => setText('status', text);
-// ?mode=doppler+room or ?mode=all starts in a mode that has no button yet; touching the buttons ends that.
-const askedMode = (PARAMS.get('mode') ?? '').replace(' ', '+'); // a + in an address reads as a space
-let urlMode = ['doppler+room', 'all'].includes(askedMode) ? askedMode : null;
-const mode = () => urlMode ?? document.querySelector('input[name=mode]:checked').value;
-// until the screen has a face for the two-signal modes they are drawn as Doppler
-const looks = (name) => (name === 'doppler+room' || name === 'all' ? 'doppler' : name);
+const mode = () => document.querySelector('input[name=mode]:checked').value;
 // Seconds of silence, shown as a big number, between pressing Record and the recording. ?delay=0 to 60 changes it.
 const delayParam = PARAMS.get('delay');
 const DELAY = delayParam === null || delayParam === '' || !Number.isFinite(Number(delayParam)) ? 5 : Math.min(60, Math.max(0, Math.round(Number(delayParam))));
@@ -180,20 +178,20 @@ function startMode(s) {
   clearInterval(s.timer);
   const fs = s.fs;
   s.pick ??= s.fc;
-  let name = mode();
-  // the simulated signal has no two-signal version
-  if (s.demo && (name === 'doppler+room' || name === 'all')) name = 'doppler';
+  const name = mode();
   s.mode = name;
   s.trace = null; // a trace belongs to one mode and one carrier
-  // the tone and the chirps together: the tone moves to a whole number of cycles per chirp period, the chirps sit below it
-  s.dual = name === 'doppler+room' || name === 'all' ? dualSignal(s.pick, fs) : null;
+  // Doppler and All send the tone and chirps together: the tone moves to a whole number of cycles per chirp period, the chirps sit below it
+  const both = name === 'doppler' || name === 'all';
+  s.dual = both ? dualSignal(s.pick, fs) : null;
   s.fc = s.dual?.tone ?? s.pick;
   s.tone = name !== 'range';
   s.breath = name === 'breathing' || name === 'all';
   s.doppler = s.tone && name !== 'breathing';
   s.room = []; s.rdeaf = 0;
-  s.rangeStatus = null;
-  s.deaf = 0;
+  s.rangeStatus = null; s.lastStatus = null;
+  s.deaf = 0; s.toneLost = false;
+  s.breathText = `Collecting: 0 of ${BREATH.minSeconds} seconds. Sit still.`;
   // ignore the first second: the new sound has not reached the mic yet
   s.skip = fs;
   s.raw = new Float32Array(0);
@@ -205,8 +203,8 @@ function startMode(s) {
   s.fill = 0;
   s.range = null;
   s.tx = name === 'range' ? makeChirp(fs) : s.dual?.tx ?? null;
-  const noRoom = (name === 'all' || name === 'doppler+room') && !s.dual;
-  say(`${s.passed} Keep still for a moment.${noRoom ? ' The tone is too low to leave room for chirps, so there is no room profile.' : ''}`);
+  s.chirp = both && !s.dual ? 'none' : 'ok';
+  say(`${s.passed} Keep still for a moment.${s.chirp === 'none' ? ' The tone is too low to leave room for chirps, so there is no room profile.' : ''}`);
 
   if (s.demo) {
     const next = simulate(name, fs, s.fc), t0 = performance.now();
@@ -302,9 +300,12 @@ function onTone(s, x, y) {
 function onFrame(s, frame, rate) {
   traceFrame(s, frame);
   s.deaf = frame.carrierDb < DOPPLER.minCarrierDb ? s.deaf + 1 : 0;
+  s.toneLost = s.deaf > 60;
   if (s.deaf) {
     // a frame is 32 ms, so 60 frames is about 2 s of silence on the tone
-    if (s.deaf > 60) fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
+    if (!s.toneLost) return;
+    // in All the chirps may still be heard: the Doppler and breathing panels say so and empty, the range panel carries on
+    if (s.mode === 'all' && s.rdeaf <= 47) { vdots = []; strand = lastVel = null; } else fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
     return;
   }
   if (s.doppler) {
@@ -314,7 +315,7 @@ function onFrame(s, frame, rate) {
       if (s.frames === 64) say(`${s.passed} Ready: wave or push your hand.`);
       return;
     }
-    if (frame.hits.length) spawnDoppler(frame.hits);
+    if (frame.hits.length) spawnDoppler(frame.hits, s.mode === 'all');
     if (!s.breath) return;
   }
   const slow = s.slow;
@@ -328,13 +329,15 @@ function onFrame(s, frame, rate) {
   }
   if (result.bpm === null) {
     strand = null;
-    say(result.reason === 'collecting'
-      ? `${s.passed} Collecting: ${Math.floor(slow.re.length / (rate / 50))} of ${BREATH.minSeconds} seconds. Sit still.`
-      : `${s.passed} No breathing figure: ${result.reason}.`);
-    return;
+    s.breathText = result.reason === 'collecting'
+      ? `Collecting: ${Math.floor(slow.re.length / (rate / 50))} of ${BREATH.minSeconds} seconds. Sit still.`
+      : `No breathing figure: ${result.reason}.`;
+  } else {
+    strand = { wave: result.wave, top: Math.max(...result.wave.map(Math.abs)), bpm: result.bpm };
+    s.breathText = '';
   }
-  strand = { wave: result.wave, top: Math.max(...result.wave.map(Math.abs)), bpm: result.bpm };
-  say(`${s.passed} Breathing figure ready.`);
+  // in All the breathing panel carries this; the status line keeps the Doppler one
+  if (s.mode === 'breathing') say(`${s.passed} ${s.breathText || 'Breathing figure ready.'}`);
 }
 
 function onRange(s, x) {
@@ -348,17 +351,28 @@ function onRange(s, x) {
     const r = rangeStep(s.range, s.segment, s.tx, s.fs, DIRECT_PATH_M, s.dual ?? undefined);
     s.range = r.state;
     if (s.trace?.state === 'recording' && s.trace.kind === 'range') traceRange(s, r);
+    s.rangeStatus = r.status;
+    s.room = r.status === 'live' ? r.room : [];
     if (s.dual) {
       // the tone carries on whatever the chirps do: no failure, no say(), no clearing of the Doppler dots
-      s.rangeStatus = r.status;
       s.rdeaf = r.status === 'no-signal' ? s.rdeaf + 1 : 0;
-      s.room = r.status === 'live' ? r.room : [];
-      document.body.dataset.room = JSON.stringify(s.room.map((e) => [Math.round(e.range * 100) / 100, Math.round(e.excessDb)]));
-      if (s.rdeaf > 47) s.room = null; // null: the chirp is not heard, as against [] for a room with no steady echo
+      if (s.rdeaf > 47) {
+        // null: the chirp is not heard, as against [] for a room with no steady echo
+        s.room = null;
+        arcs = [];
+        if (s.mode === 'all') {
+          dots = [];
+          lastRange = null;
+          if (s.toneLost) fail("The mic can't hear the tone or the chirp any more. Raise the volume, then press Start again.");
+        }
+        if (!session) return;
+      }
+      syncArcs(s);
+      if (s.mode === 'all' && s.rdeaf <= 47 && r.hits.length) spawnRange(r.hits);
       continue;
     }
-    if (r.status !== s.rangeStatus) {
-      s.rangeStatus = r.status;
+    if (r.status !== s.lastStatus) {
+      s.lastStatus = r.status;
       if (r.status !== 'live') clearScene();
       say(`${s.passed} ${{
         'no-signal': "Range: the mic can't pick out the chirp. Raise the volume.",
@@ -373,9 +387,9 @@ function onRange(s, x) {
       fail("The mic can't pick out the chirp. Raise the volume, then press Start again.");
       return;
     }
-    // the stage still ends at 1.5 m; the gate reaches further, so what lies beyond is not drawn
-    const near = r.hits.filter((h) => h.range <= STAGE_M);
-    if (near.length) spawnRange(near);
+    syncArcs(s);
+    // every hit the pipeline reports is drawn: it reaches RANGE.max, which is the stage
+    if (r.hits.length) spawnRange(r.hits);
   }
 }
 
@@ -419,7 +433,7 @@ function traceChunk(s, bb, n0, pos, y) {
     const raw = new Float32Array(t.raw1.length + y.length - from);
     raw.set(t.raw1);
     raw.set(y.subarray(from), t.raw1.length);
-    const b = demodulate(raw, s.fs, s.fc, t.n1);
+    const b = demodulate(raw, s.fs, s.fc, t.n1, !!s.dual);
     t.raw1 = raw.slice(b.consumed);
     t.n1 += b.consumed;
     for (let k = 0; k < b.re.length; k++) { t.ch[1].re.push(b.re[k]); t.ch[1].im.push(b.im[k]); }
@@ -523,24 +537,30 @@ function syncTrace(s) {
   setText('rec-line', !t ? '' : counting ? 'Recording starts when the count ends.' : t.state === 'done' ? 'Recorded. Save the trace to a file.' : t.live);
 }
 
-// ---- The screen. A dot exists only because dsp.js returned a hit; the breathing strand only because it returned a wave. ----
+// ---- The screen. A dot exists only because dsp.js returned a hit; an arc only because it listed a steady echo; the breathing strand only because it returned a wave. ----
 
 const POOL = 1200;
 const TAU = 2 * Math.PI;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
-let dots = [];
-let last = null; // newest strongest hit, for the readout
+let dots = [];    // the moving cloud, and Doppler's dots on the stage
+let vdots = [];   // Doppler's dots on the strip (All)
+let arcs = [];    // room arcs
+let lastRange = null; // newest strongest hit of each kind, for the readouts
+let lastVel = null;
 let strand = null;
 
 function clearScene() {
   dots = [];
-  last = strand = null;
+  vdots = [];
+  arcs = [];
+  lastRange = lastVel = strand = null;
 }
 
 const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(TAU * Math.random());
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const degrees = (d) => d * Math.PI / 180;
 const twinkle = () => ({ period: 1.3 + 1.8 * Math.random(), phase: TAU * Math.random() });
+const MONO = 'ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace';
 
 function spawn(dot) {
   if (dots.length >= POOL) return;
@@ -556,11 +576,11 @@ const strength = (excessDb) => clamp(0.25 + excessDb / 30, 0.35, 1);
 
 // The distance is measured; the sideways angle is decoration, kept centred so it never suggests a bearing.
 function spawnRange(hits) {
-  last = { t: performance.now(), range: hits[0].range };
+  lastRange = { t: performance.now(), range: hits[0].range };
   for (const h of hits.slice(0, 3)) {
     for (let j = clamp(Math.round(h.excessDb), 2, 24); j > 0; j--) {
       spawn({
-        r: clamp(h.range + 0.06 * gauss(), RANGE.min, STAGE_M),
+        r: clamp(h.range + 0.06 * gauss(), RANGE.min, RANGE.max),
         angle: clamp(degrees(14) * gauss(), -degrees(35), degrees(35)),
         alpha: strength(h.excessDb),
       });
@@ -568,22 +588,35 @@ function spawnRange(hits) {
   }
 }
 
-// Only the speed is measured; where a dot starts is decoration.
-function spawnDoppler(hits) {
+// Only the speed is measured. On the stage where a dot starts is decoration; on the strip its place is the speed.
+function spawnDoppler(hits, strip) {
   const top = hits.reduce((a, b) => (b.excessDb > a.excessDb ? b : a));
-  last = { t: performance.now(), velocity: top.velocity };
+  lastVel = { t: performance.now(), velocity: top.velocity };
   for (const h of hits) {
     for (let j = h.excessDb > 10 ? 2 : 1; j > 0; j--) {
-      spawn({
-        r: 0.2 + 1.2 * Math.random(),
-        angle: degrees(18) * gauss(),
-        alpha: Math.max(0.5, strength(h.excessDb)),
-        velocity: h.velocity,
-        size: 2.5,
-        fadeIn: 120, hold: 300, fadeOut: 300,
-      });
+      const dot = { born: performance.now(), alpha: Math.max(0.5, strength(h.excessDb)), velocity: h.velocity, size: 2.5, fadeIn: 120 };
+      if (strip) {
+        if (vdots.length < POOL) vdots.push({ ...dot, dy: gauss(), hold: 600, fadeOut: 900 });
+      } else {
+        spawn({ ...dot, r: 0.2 + 1.2 * Math.random(), angle: degrees(18) * gauss(), hold: 300, fadeOut: 300 });
+      }
     }
   }
+}
+
+// The room list changes with the page's own steady-echo list; positions are fixed for an arc's life.
+function stageNow(name = mode()) {
+  const c = $('cloud');
+  return name === 'all' ? allLayout(c.clientWidth, c.clientHeight).hero : stageLayout(c.clientWidth, c.clientHeight, view === 'running');
+}
+
+function syncArcs(s) {
+  const echoes = s.room ?? [];
+  document.body.dataset.room = JSON.stringify(echoes.map((e) => [Math.round(e.range * 100) / 100, Math.round(e.excessDb)]));
+  if (s.mode === 'breathing') return;
+  const lay = stageNow(s.mode), factor = spacingFactor(echoes, lay), now = performance.now();
+  arcs = reconcileArcs(arcs, echoes, now, (e) => arcDots(e, lay, Math.random, gauss, factor)
+    .slice(0, Math.max(0, ARC_POOL - arcs.reduce((t, a) => t + a.dots.length, 0))));
 }
 
 // Fixed per sample, so the strand does not boil on each redraw.
@@ -600,43 +633,51 @@ function paint(x, y, size, alpha) {
 }
 
 const shimmer = (d, now) => (calm.matches ? 1 : 1 + 0.4 * Math.sin(TAU * now / 1000 / d.period + d.phase));
+const place = (r, ang, lay) => ({ x: lay.o.x + lay.S * r * Math.sin(ang), y: lay.o.y - lay.S * r * Math.cos(ang) });
 
-function drawStage(name, o, scale, width) {
-  g.lineWidth = 1.5;
-  g.strokeStyle = g.fillStyle = '#fff';
-  g.globalAlpha = 0.25;
-  // on a narrow screen the outer arcs end inside the margin instead of running off it
-  const arcs = [0.5, 1, 1.5].map((metres) => {
-    const r = metres * scale;
-    const half = Math.min(Math.asin(r ? Math.min(1, (width / 2 - 24) / r) : 0), fanHalf(width));
-    return { metres, r, half, dx: r * Math.sin(half) };
-  });
-  for (const { r, half } of arcs) {
-    g.beginPath();
-    g.arc(o.x, o.y, r, 1.5 * Math.PI - half, 1.5 * Math.PI + half);
-    g.stroke();
-  }
+// The ruler is a scale for distance straight ahead, not a detection: it shows before Start and on failure too.
+function drawStage(lay) {
+  const { o, S, left } = lay;
   g.globalAlpha = 1;
-  g.font = '13px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace';
+  g.font = `13px ${MONO}`;
+  g.textAlign = 'left';
+  g.fillStyle = 'rgba(255,255,255,.25)';
+  for (let d = 0.5; d <= STAGE_M + 1e-9; d += 0.5) g.fillRect(left, Math.round(o.y - S * d), 8, 1);
   g.fillStyle = '#a6a6a6';
-  if (name === 'range' && view === 'running') {
-    g.textAlign = 'right';
-    for (const { metres, r, dx } of arcs) {
-      // above the arc's end; below it where the arc was cut short, so the line does not cross the text
-      g.fillText(`${metres} m`, o.x + dx, o.y - Math.sqrt(r * r - dx * dx) + (dx < r ? 14 : -4));
-    }
-  }
+  for (let d = 1; d <= STAGE_M; d++) g.fillText(`${d} m`, left + 12, o.y - S * d + 4);
   g.fillRect(o.x - 14, o.y, 28, 1);
   g.textAlign = 'center';
   g.fillText('laptop', o.x, o.y + 18);
   paint(o.x, o.y, 3, 1);
 }
 
-const REACH = 1.45; // metres
-// a narrow screen gets a 110 degree fan
-const fanHalf = (width) => degrees(width < 480 ? 55 : 90);
+function drawArcs(now, lay, step) {
+  const still = calm.matches, tags = [];
+  arcs = arcs.filter((a) => a.gone === null || now - a.gone <= 900);
+  for (const a of arcs) {
+    const fade = arcFade(a, now, still);
+    if (fade <= 0) continue;
+    const peak = arcAlpha(a.excessDb);
+    for (const d of a.dots) {
+      const r = Math.max(0, a.range + d.dr), p = place(r, d.u * fanLimit(lay, r), lay);
+      paint(p.x, p.y, 1.4, (still ? peak : Math.max(0.35, peak * arcFlicker(d, now / 1000))) * fade);
+    }
+    if (a.gone === null) {
+      const lim = fanLimit(lay, a.range), end = place(a.range, lim, lay);
+      // above the arc's end; below it where the screen edge cut the arc short
+      tags.push({ x: end.x - 8, y: end.y + (lim < degrees(70) - 1e-6 ? 14 : -10), excessDb: a.excessDb, text: metresText(a.range, step) });
+    }
+  }
+  g.globalAlpha = 1;
+  g.font = `13px ${MONO}`;
+  g.fillStyle = '#a6a6a6';
+  g.textAlign = 'right';
+  for (const t of pickLabels(tags, 18)) g.fillText(t.text, t.x, t.y);
+}
 
-function drawDots(now, o, scale, width) {
+const REACH = 1.45; // metres
+
+function drawDots(now, lay) {
   const still = calm.matches;
   dots = dots.filter((d) => now - d.born < (still ? 150 + d.hold + 150 : d.fadeIn + d.hold + d.fadeOut));
   for (const d of dots) {
@@ -649,13 +690,13 @@ function drawDots(now, o, scale, width) {
     const r = d.velocity ? Math.min(travelled, REACH) : travelled;
     if (r < 0 || alpha <= 0) continue;
     // inside the fan and the screen edges; only the decorative angle gives way, never the distance
-    const limit = Math.min(fanHalf(width), Math.asin(Math.min(1, (width / 2 - 8) / (scale * r))));
+    const limit = fanLimit(lay, r);
     const angle = clamp(d.angle, -limit, limit);
     const sin = Math.sin(angle), cos = Math.cos(angle);
-    const x = o.x + scale * r * sin, y = o.y - scale * r * cos;
+    const { x, y } = place(r, angle, lay);
     paint(x, y, d.size, alpha);
     if (d.velocity && !still) {
-      const back = scale * (Math.min(r + d.velocity * 0.09, REACH) - r);
+      const back = lay.S * (Math.min(r + d.velocity * 0.09, REACH) - r);
       g.globalAlpha = Math.min(1, alpha) * 0.25;
       g.strokeStyle = '#fff';
       g.lineWidth = 1.5;
@@ -667,46 +708,105 @@ function drawDots(now, o, scale, width) {
   }
 }
 
-function drawStrand(now, width, top, height) {
+// All: speed on a horizontal axis, away to the left. Nothing is drawn between the two guard ticks: slower does not show.
+function drawStrip(now, strip, drawH, s) {
+  const mid = strip.y + drawH / 2, perHz = C / (2 * s.fc);
+  const vmax = (s.dual ? DUAL.dopplerMaxHz : DOPPLER.maxHz) * perHz, guard = DOPPLER.guardHz * perHz;
+  const zero = strip.x + strip.w / 2, gx = stripX(guard, vmax, strip) - zero;
+  g.globalAlpha = 1;
+  g.fillStyle = 'rgba(255,255,255,.25)';
+  g.fillRect(strip.x + 8, mid, zero - gx - strip.x - 8, 1);
+  g.fillRect(zero + gx, mid, strip.x + strip.w - 8 - zero - gx, 1);
+  g.fillRect(zero - gx, mid - 4, 1, 9);
+  g.fillRect(zero + gx, mid - 4, 1, 9);
+  g.font = `13px ${MONO}`;
+  g.fillStyle = '#a6a6a6';
+  g.textAlign = 'left';
+  g.fillText('AWAY', strip.x, strip.y + drawH - 2);
+  g.textAlign = 'right';
+  g.fillText('TOWARD', strip.x + strip.w, strip.y + drawH - 2);
+  const still = calm.matches;
+  vdots = vdots.filter((d) => now - d.born < (still ? 150 + d.hold + 150 : d.fadeIn + d.hold + d.fadeOut));
+  for (const d of vdots) {
+    const age = now - d.born, fadeIn = still ? 150 : d.fadeIn, fadeOut = still ? 150 : d.fadeOut;
+    const out = clamp((age - fadeIn - d.hold) / fadeOut, 0, 1);
+    paint(stripX(d.velocity, vmax, strip), clamp(mid + d.dy * drawH / 6, strip.y + 4, strip.y + drawH - 20), d.size, d.alpha * Math.min(1, age / fadeIn) * (1 - out) ** 2);
+  }
+}
+
+// `compact` is the All panel: every third sample, two companions, a smaller swing.
+function drawStrand(now, x0, width, top, height, compact = false) {
   if (!strand) return;
-  const mid = top + height / 2, amp = 0.18 * height, n = strand.wave.length;
+  const mid = top + height / 2, amp = (compact ? 0.4 : 0.18) * height, n = strand.wave.length;
   strand.wave.forEach((v, i) => {
-    const x = 24 + i / 600 * (width - 48), y = mid - 0.9 * v / strand.top * amp;
+    if (compact && i % 3) return;
+    const x = x0 + i / 600 * width, y = mid - 0.9 * v / strand.top * amp;
     const fresh = clamp((i - 0.9 * n) / (0.1 * n), 0, 1);
     STRAND[i].forEach((d, j) => {
+      if (compact && j > 2) return;
       const alpha = j ? 0.55 : 0.9 + 0.1 * fresh;
-      paint(x, y + d.dy, 1.4, alpha * shimmer(d, now));
+      paint(x, y + (compact ? d.dy * 6 / 11 : d.dy), 1.4, alpha * shimmer(d, now));
     });
   });
 }
 
-function readout(label, value = '\u2014', unit = '') {
-  setText('r-label', label);
-  setText('r-value', value);
-  setText('r-unit', unit);
+// ---- Words and numbers beside the drawing ----
+
+// label, value, unit of one panel: r- for the main readout, d- for Doppler and b- for breathing (All)
+function head(p, label, value = '—', unit = '') {
+  setText(`${p}-label`, label);
+  setText(`${p}-value`, value);
+  setText(`${p}-unit`, unit);
 }
 
-function updateReadout(s, now) {
-  const m = looks(s.mode);
-  if (m === 'range') {
-    if (last && now - last.t < 500) readout('Range', `\u2248 ${(Math.round(last.range * 20) / 20).toFixed(2)}`, 'm');
-    else readout(s.rangeStatus === 'live' ? 'No echo' : 'Range');
-  } else if (m === 'doppler') {
-    if (s.frames < 64) readout('Learning the room');
-    else if (last && now - last.t < 300) readout(last.velocity > 0 ? 'Toward' : 'Away', Math.abs(last.velocity).toFixed(1), 'm/s');
-    else readout('Still');
-  } else {
-    readout('Breaths per minute', strand ? strand.bpm.toFixed(0) : undefined);
+const rangeHead = (s, now, step) => {
+  if (lastRange && now - lastRange.t < 500) head('r', 'Range', `≈ ${roundTo(lastRange.range, step).toFixed(step >= 0.1 ? 1 : 2)}`, 'm');
+  else head('r', s.rangeStatus === 'live' && s.rdeaf < 48 ? 'No echo' : 'Range');
+};
+const dopplerHead = (p, s, now) => {
+  if (s.toneLost) head(p, 'Doppler');
+  else if (s.frames < 64) head(p, 'Learning the room');
+  else if (lastVel && now - lastVel.t < 300) head(p, lastVel.velocity > 0 ? 'Toward' : 'Away', Math.abs(lastVel.velocity).toFixed(1), 'm/s');
+  else head(p, 'Still');
+};
+const breathHead = (p, s) => head(p, 'Breaths per minute', strand && !s.toneLost ? strand.bpm.toFixed(0) : undefined);
+
+function updateReadouts(s, now, name) {
+  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp === 'none' ? 'none' : s.room === null ? 'lost' : 'ok', step }));
+  if (name === 'range') { rangeHead(s, now, 0.05); room(0.05); }
+  else if (name === 'doppler') { dopplerHead('r', s, now); room(0.1); }
+  else if (name === 'breathing') breathHead('r', s);
+  else {
+    rangeHead(s, now, 0.1);
+    room(0.1);
+    setText('r-state', s.chirp === 'none' ? 'No chirps: the tone is too low to leave room for them.'
+      : s.room === null ? "The mic can't pick out the chirp. Raise the volume."
+        : s.rangeStatus !== 'live' ? 'Keep still, learning the room.' : '');
+    dopplerHead('d', s, now);
+    setText('d-state', s.toneLost ? "The mic can't hear the tone." : '');
+    breathHead('b', s);
+    setText('b-state', s.toneLost ? "The mic can't hear the tone." : s.breathText);
   }
 }
 
-function note(name) {
-  return {
-    range: 'Only distance is measured. The sideways spread of the dots is decoration: this sonar cannot tell direction or shape.',
-    doppler: 'Only speed, toward or away, is measured. Where the dots sit is decoration. Slower than about '
-      + `${(DOPPLER.guardHz * C / (2 * (session?.fc ?? 19000))).toFixed(1)} m/s does not show.`,
-    breathing: 'Chest movement over the last 30 seconds, not to scale. The scatter round the line is decoration.',
-  }[name];
+// In All the three panels sit where the layout puts them; everywhere else the stylesheet does.
+let placed = '';
+function placeDom(all) {
+  const key = all ? `${innerWidth}x${innerHeight}` : '';
+  if (key === placed) return;
+  placed = key;
+  const at = (id, r, extra = {}) => {
+    const el = $(id);
+    el.style.cssText = r ? `left:${r.x}px;top:${r.y}px;width:${r.w}px;` + Object.entries(extra).map(([k, v]) => `${k}:${v}`).join(';') : '';
+  };
+  at('p-range', all?.range);
+  at('p-doppler', all?.doppler);
+  at('p-breathing', all?.breathing);
+  for (const [id, panel] of [['d-state', all?.doppler], ['b-state', all?.breathing]]) {
+    $(id).style.top = panel ? `${panel.state.y - panel.y}px` : '';
+  }
+  at('note', all?.note && { x: all.note.x - Math.min(all.note.w, 880) / 2, y: 0, w: Math.min(all.note.w, 880) }, { transform: 'none', top: 'auto' });
+  at('status', all?.status && { x: all.status.x, y: 0, w: all.status.w }, { top: 'auto', 'max-width': 'none' });
 }
 
 function draw(now) {
@@ -723,19 +823,41 @@ function draw(now) {
   g.fillRect(0, 0, width, height);
   g.globalCompositeOperation = 'lighter';
 
-  const narrow = width <= 600, top = narrow ? 150 : 160;
-  // a phone needs room below the laptop for the note and status only while running
-  const bottom = !narrow ? 96 : view === 'running' ? 176 : 104;
-  const o = { x: width / 2, y: height - bottom };
-  const scale = Math.max(0, Math.min((height - bottom - top) / 1.5, (width / 2 - 16) / 0.7));
-  const name = looks(mode());
-  if (name !== 'breathing') drawStage(name, o, scale, width);
+  const name = mode(), running = view === 'running', s = session;
+  document.body.dataset.mode = name;
+  const all = name === 'all' ? allLayout(width, height) : null;
+  const wide = width > 600;
+  if (name === 'breathing') {
+    // the single breathing screen is the design's: no arcs, the strand across the stage
+    const top = wide ? 160 : 150, bottom = wide ? 96 : running ? 176 : 104;
+    if (running) drawStrand(now, 24, width - 48, top, height - top - bottom);
+  } else {
+    const lay = all ? all.hero : stageLayout(width, height, running);
+    drawStage(lay);
+    if (running) {
+      if (all?.hairline) {
+        g.fillStyle = 'rgba(255,255,255,.15)';
+        g.fillRect(all.hairline.x, all.hairline.y0, 1, all.hairline.y1 - all.hairline.y0);
+      }
+      drawArcs(now, lay, name === 'range' ? 0.05 : 0.1);
+      drawDots(now, lay);
+      if (all) {
+        drawStrip(now, all.doppler.strip, wide ? all.doppler.strip.h : 44, s);
+        drawStrand(now, all.breathing.strand.x + 8, all.breathing.strand.w - 16, all.breathing.strand.y, wide ? all.breathing.strand.h : 54, true);
+      }
+    }
+  }
   syncTrace(session);
-  if (view !== 'running') return;
-  drawDots(now, o, scale, width);
-  drawStrand(now, width, top, height - top - bottom);
-  updateReadout(session, now);
-  setText('note', note(name));
+  // what is alive on the screen (cloud, strip, arcs), for the browser checks: a dim arc and a dot look alike in pixels
+  document.body.dataset.pools = [dots.length, vdots.length, arcs.filter((a) => a.gone === null).length].join(' ');
+  // sections that exist only in All, and the room line that exists only where there is a stage
+  $('p-doppler').hidden = $('p-breathing').hidden = !(running && all);
+  $('room').hidden = !running || name === 'breathing';
+  $('r-state').hidden = !(running && all);
+  placeDom(all);
+  if (!running) return;
+  updateReadouts(s, now, name);
+  setText('note', noteText(name, { guard: DOPPLER.guardHz * C / (2 * (s.fc ?? 19000)), chirp: s.chirp }));
 }
 
 $('tag').hidden = !DEMO;
@@ -745,7 +867,6 @@ $('rec').addEventListener('click', () => { if (session?.mode && !DEMO) startTrac
 $('save').addEventListener('click', () => saveTrace(session));
 for (const radio of document.querySelectorAll('input[name=mode]')) {
   radio.addEventListener('change', () => {
-    urlMode = null;
     if (session?.mode) startMode(session);
   });
 }

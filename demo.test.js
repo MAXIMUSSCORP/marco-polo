@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { simulate } from './demo.js';
-import { demodulate, dopplerFrame, breathing, makeChirp, rangeStep } from './dsp.js';
+import { DUAL, demodulate, dopplerFrame, breathing, dualSignal, makeChirp, rangeStep } from './dsp.js';
 
 const FS = 48000, FC = 19000;
 
@@ -14,18 +14,49 @@ function take(mode, seconds) {
 
 const join = (chunks) => Float32Array.from(chunks.flatMap((c) => [...c]));
 
-test('demo doppler: quiet first, then motion both ways', () => {
-  const bb = demodulate(join(take('doppler', 8)), FS, FC);
-  const hits = (from, to) => {
-    const out = [];
-    for (let i = from * bb.rate; i + 256 <= to * bb.rate; i += 64) {
-      out.push(...dopplerFrame(bb.re.subarray(i, i + 256), bb.im.subarray(i, i + 256), bb.rate, FC).hits);
+// The page's own two-signal path: the tone's baseband for Doppler and breathing, the chirps for the room.
+function run(mode, seconds) {
+  const d = dualSignal(FC, FS), next = simulate(mode, FS, d.tone);
+  let raw = new Float32Array(0), n0 = 0, re = [], im = [], state = null, frames = 0, calib = null;
+  const slow = { re: [], im: [], r: 0, i: 0, n: 0 }, out = { hits: [], room: [], bpm: null };
+  for (let t = 0; t < seconds * FS;) {
+    const x = next(); t += x.length;
+    const all = new Float32Array(raw.length + x.length); all.set(raw); all.set(x, raw.length);
+    const bb = demodulate(all, FS, d.tone, n0, true);
+    raw = all.slice(bb.consumed); n0 += bb.consumed; re.push(...bb.re); im.push(...bb.im);
+    for (let i = 0; i < bb.re.length; i++) {
+      slow.r += bb.re[i] / 50; slow.i += bb.im[i] / 50;
+      if (++slow.n === 50) { slow.re.push(slow.r); slow.im.push(slow.i); slow.r = slow.i = slow.n = 0; }
     }
-    return out;
-  };
-  assert.equal(hits(0, 3.5).length, 0);
-  const moving = hits(4, 8);
+    while (re.length >= 256) {
+      const f = dopplerFrame(re.slice(0, 256), im.slice(0, 256), bb.rate, d.tone, calib && frames >= 64 ? calib : null, DUAL.dopplerMaxHz);
+      re.splice(0, 32); im.splice(0, 32);
+      if (frames++ < 64) { calib = calib ? calib.map((v, i) => Math.max(v, f.power[i])) : f.power; continue; }
+      out.hits.push(...f.hits.map((h) => ({ ...h, t: t / FS })));
+    }
+    const r = rangeStep(state, x, d.tx, FS, 0, d);
+    state = r.state;
+    out.room.push(...r.room.map((e) => ({ ...e, t: t / FS })));
+  }
+  if (slow.re.length > 600) { slow.re.splice(0, slow.re.length - 600); slow.im.splice(0, slow.im.length - 600); }
+  out.bpm = breathing(slow.re, slow.im, 20).bpm;
+  return out;
+}
+
+test('demo doppler: quiet first, then motion both ways, and the room shows its still reflector', () => {
+  const { hits, room } = run('doppler', 30);
+  assert.equal(hits.filter((h) => h.t < 3.5).length, 0);
+  const moving = hits.filter((h) => h.t >= 4);
   assert.ok(moving.some((h) => h.velocity > 0.2) && moving.some((h) => h.velocity < -0.2));
+  assert.ok(room.some((e) => Math.abs(e.range - 1.3) < 0.1));
+});
+
+test('demo all: the chest, the hand bursts and the room come out of the one signal', () => {
+  const { hits, room, bpm } = run('all', 50);
+  assert.equal(hits.filter((h) => h.t < 3.5).length, 0);
+  assert.ok(hits.some((h) => h.t >= 4 && h.t < 11) && hits.filter((h) => h.t > 14 && h.t < 48).length === 0);
+  assert.ok(room.some((e) => Math.abs(e.range - 1.3) < 0.1));
+  assert.ok(Math.abs(bpm - 15) < 1, `${bpm}`);
 });
 
 test('demo range: quiet first, then a target that moves', () => {
