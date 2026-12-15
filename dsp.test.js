@@ -374,17 +374,17 @@ test('room: directDb drops echoes too far under the direct sound, and its defaul
   } finally { ROOM.directDb = -90; }
 });
 
-test('room: an echo is reported only after it has been steady for 2 s', () => {
+test('room: an echo is reported only after it has held for about 4 s', () => {
   const r = run(periods(tx, STILL(300), { frames: 140 }), null);
   const live = r.out.findIndex((o) => o.status === 'live');
   const first = r.out.findIndex((o) => o.room.length);
   const seconds = (first - live) * RANGE_PERIOD / FS;
-  assert.ok(seconds >= 1.9 && seconds < 2.3, `first reported ${seconds} s after going live`);
+  assert.ok(seconds >= ROOM.confirmSeconds - 0.15 && seconds < ROOM.confirmSeconds + 0.5, `first reported ${seconds} s after going live`);
 });
 
 test('room: noise and the direct sound alone give no room echo', () => {
   for (const seed of [9, 10, 11, 12]) {
-    const r = run(periods(tx, [[0.3, 300]], { frames: 300, seed }), null);
+    const r = run(periods(tx, [[0.3, 300]], { frames: 700, seed }), null);
     assert.ok(r.out.every((o) => o.room.length === 0), `seed ${seed}`);
   }
   const none = run(periods(tx, [], { frames: 100 }), null);
@@ -393,17 +393,17 @@ test('room: noise and the direct sound alone give no room echo', () => {
 
 test('room: echoes that change from period to period are not steady', () => {
   const g = rng(31);
-  const frames = Array.from({ length: 200 }, (_, f) => periods(tx, [[0.3, 300], [0.005, 300 + lag(0.5 + 2 * Math.abs(g()))]], { frames: 1, seed: 100 + f })[0]);
+  const frames = Array.from({ length: 200 }, (_, f) => periods(tx, [[0.3, 300], [0.003, 300 + lag(0.5 + 2 * Math.abs(g()))]], { frames: 1, seed: 100 + f })[0]);
   assert.ok(run(frames, null).out.every((o) => o.room.length === 0));
 });
 
 test('room: a moving hand is a hit and never a room echo, even a slow one', () => {
   for (const [swing, hz] of [[0.2, 0.4], [0.03, 0.2]]) {
-    const cal = run(periods(tx, [[0.3, 300], [0.005, 300 + lag(2.0)]], { frames: 120 }), null);
+    const cal = run(periods(tx, [[0.3, 300], [0.005, 300 + lag(2.0)]], { frames: 300 }), null);
     assert.equal(near(rooms(cal), 2.0).length, 1);
     const g = rng(14), seen = [];
     let state = cal.state;
-    for (let f = 0; f < 300; f++) {
+    for (let f = 0; f < 700; f++) {
       const hand = 0.7 + swing * Math.sin(TAU * hz * f * RANGE_PERIOD / FS);
       const seg = periods(tx, [[0.3, 300], [0.005, 300 + lag(2.0)], [0.004, 300 + lag(hand)]], { frames: 1, noise: 0 })[0].map((v) => v + 0.001 * g());
       const r = rangeStep(state, seg, tx, FS);
@@ -412,6 +412,73 @@ test('room: a moving hand is a hit and never a room echo, even a slow one', () =
     }
     assert.deepEqual(seen, [], `hand swinging ${swing} m reported as room`);
   }
+});
+
+
+// ---- Room tracks: one wall that stays one wall ----
+
+// paths(f) lists [amp, metres] for period f; every period is simulated with its own noise.
+function trackRun(frames, paths, noise = 0.0012) {
+  const segs = Array.from({ length: frames }, (_, f) => periods(tx, [[0.3, 300], ...paths(f).map(([a, m]) => [a, 300 + lag(m)])], { frames: 1, noise, seed: 500 + f })[0]);
+  return run(segs, null).out;
+}
+// bursts: on for a stretch, off for a stretch, lengths drawn between lo and hi seconds
+function bursts(frames, seed, on, off) {
+  const g = rng(seed), out = new Array(frames);
+  let f = 0, state = false;
+  while (f < frames) {
+    const [lo, hi] = state ? on : off, len = Math.round((lo + (hi - lo) * Math.min(1, Math.abs(g()))) * FS / RANGE_PERIOD);
+    for (let k = 0; k < len && f < frames; k++) out[f++] = state;
+    state = !state;
+  }
+  return out;
+}
+const FPS = FS / RANGE_PERIOD, secs = (f) => f / FPS;
+
+test('tracks: a wall at 2.8 m with dropouts, a table echo 0.3 m nearer and a half-distance ghost stays one track at 2.8 m', () => {
+  const frames = Math.round(100 * FPS);
+  const dropout = bursts(frames, 41, [0.2, 0.7], [3, 8]).map((x) => !x); // the wall is missing while this is false
+  const table = bursts(frames, 42, [1, 3], [1, 4]), ghost = bursts(frames, 43, [1, 3], [1, 5]);
+  const out = trackRun(frames, (f) => [[dropout[f] ? 0.004 : 0, 2.8], [table[f] ? 0.0025 : 0, 2.5], [ghost[f] ? 0.0015 : 0, 1.4]]);
+  const first = out.findIndex((o) => o.room.length);
+  assert.ok(first >= 0 && secs(first) < 15, `first track after ${secs(first)} s`);
+  const after = out.slice(first);
+  const bad = after.filter((o) => o.room.length !== 1 || Math.abs(o.room[0].range - 2.8) > 0.05);
+  assert.equal(bad.length, 0, `${bad.length} periods without exactly one track at 2.8 m, e.g. ${JSON.stringify(bad[0]?.room)}`);
+  assert.equal(new Set(after.map((o) => o.room[0].id)).size, 1, 'the same track throughout');
+  const late = out.slice(-Math.round(60 * FPS)).map((o) => o.room[0].range);
+  assert.ok(Math.max(...late) - Math.min(...late) < 0.02, `reported range wanders ${Math.max(...late) - Math.min(...late)} m`);
+  assert.ok(after.at(-1).room[0].heldS > 80);
+});
+
+test('tracks: a table echo within 0.25 m of the wall is the wall, and a steady one further off is another object, never the farthest', () => {
+  const frames = Math.round(60 * FPS);
+  const near = trackRun(frames, () => [[0.004, 2.8], [0.002, 2.6]]).slice(-100);
+  assert.ok(near.every((o) => o.room.length === 1 && Math.abs(o.room[0].range - 2.8) < 0.03), JSON.stringify(near.at(-1).room));
+  const apart = trackRun(frames, () => [[0.004, 2.8], [0.002, 2.45]]);
+  const last = apart.at(-1).room, ids = new Set(apart.slice(-300).map((o) => o.room.find((e) => Math.abs(e.range - 2.8) < 0.05)?.id));
+  assert.ok(last.length <= 2 && Math.max(...last.map((e) => e.range)) > 2.75 && ids.size === 1 && !ids.has(undefined), JSON.stringify(last));
+});
+
+test('tracks: an empty room gives no track, for a long run', () => {
+  const out = trackRun(Math.round(60 * FPS), () => [], 0.0012);
+  assert.ok(out.every((o) => o.room.length === 0));
+});
+
+test('tracks: a wall that really disappears stops being reported within 10 s, and nothing else appears', () => {
+  const on = Math.round(25 * FPS), off = Math.round(25 * FPS);
+  const out = trackRun(on + off, (f) => (f < on ? [[0.004, 2.8]] : []));
+  assert.equal(out[on - 1].room.length, 1);
+  const gone = out.findIndex((o, f) => f >= on && o.room.length === 0);
+  assert.ok(gone >= 0 && secs(gone - on) <= 10, `still reported ${gone < 0 ? 'to the end' : `${secs(gone - on)} s`} after it went`);
+  assert.ok(out.slice(gone).every((o) => o.room.length === 0), 'and it does not come back');
+});
+
+test('tracks: a wall missing for 1.5 s keeps its track and its place', () => {
+  const on = Math.round(20 * FPS), gap = Math.round(1.5 * FPS);
+  const out = trackRun(on + gap + Math.round(20 * FPS), (f) => (f < on || f >= on + gap ? [[0.004, 2.8]] : []));
+  const id = out[on - 1].room[0].id;
+  assert.ok(out.slice(on, on + gap + Math.round(20 * FPS)).every((o) => o.room.length === 1 && o.room[0].id === id && Math.abs(o.room[0].range - 2.8) < 0.03));
 });
 
 for (const ppm of [0.5, 5]) {

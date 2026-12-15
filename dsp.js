@@ -368,10 +368,16 @@ export const ROOM = {
   minDb: 6,           // steady echo amplitude over the noise of one period (median residual); tune live
   directDb: -90,      // and at least this far under the direct sound; -90 changes nothing. Raise it (say -45) if arcs sit just past the blind zone in open space
   max: 3,             // metres
-  count: 8,
-  steadySeconds: 2,   // an echo must hold still this long before it is reported
-  change: 0.35,       // how much of its own size an echo's value may drift over the 2 s and still be the same echo
-  cell: 2,            // samples (7 mm) it may wander and still be the same echo
+  count: 8,           // tracks, candidates included
+  agree: 0.35,        // the 2 s background may differ from the slow one by this share of it at a peak: the room that is there now is the room that was averaged
+  slowAlpha: 0.004,   // the profile the peaks are picked from is averaged over about 10 s (the moving-echo background keeps its 2 s)
+  cell: 3,            // range bins a peak may differ from its track and still support it
+  mergeM: 0.25,       // a peak this near a stronger one is its replica or sidelobe, not another wall
+  confirmSeconds: 4,  // a track is reported after it has held this long
+  dropSeconds: 6,     // and dropped after this long without support
+  gapSeconds: 1,      // a candidate that goes this long without support is forgotten
+  holdRatio: 0.7,     // share of its life a candidate must have been supported to be confirmed
+  smooth: 0.01,       // per period; the reported range moves slowly (time constant about 4 s)
   sidelobeDb: -30,    // closer than where the direct sound's own sidelobes fall below this, a steady echo cannot be told from them
 };
 
@@ -420,7 +426,55 @@ function withoutDirect(re, im, tx) {
   };
 }
 
-const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0, late: 0, room: [] });
+// Steady echoes as tracks, one period at a time. A peak within ROOM.cell bins of a track supports it; the track's range and
+// strength then move slowly, so the reported value does not wander. A peak within ROOM.mergeM of a stronger one is that one's
+// replica or sidelobe (a table, a second bounce) and is dropped. A new track is only a candidate: confirmed after
+// ROOM.confirmSeconds of being supported, and then kept until it has gone ROOM.dropSeconds without support.
+function trackStep(old, nextId, peaks, now, per, close, acf) {
+  const weight = (x) => x.amp * (x.confirmed ? 1.5 : 1);
+  const tracks = old.map((t) => ({ ...t, hit: false }));
+  for (const p of peaks) {
+    const t = tracks.filter((q) => Math.abs(q.lag - p.lag) <= ROOM.cell).sort((a, b) => Math.abs(a.lag - p.lag) - Math.abs(b.lag - p.lag))[0];
+    p.track = t;
+    p.w = t ? weight(t) : p.amp;
+  }
+  peaks.sort((a, b) => b.w - a.w);
+  // a dropped peak's own sidelobes are replicas too, so every stronger peak is checked, kept or not
+  const kept = [];
+  peaks.forEach((p, i) => {
+    if (peaks.slice(0, i).every((q) => Math.abs(q.lag - p.lag) > close && p.amp > 1.5 * q.amp * acf[Math.abs(q.lag - p.lag)])) kept.push(p);
+  });
+  for (const p of kept) {
+    const t = p.track;
+    if (t && !t.hit) {
+      t.hit = true; t.miss = 0; t.seen++;
+      t.lag += ROOM.smooth * (p.lag - t.lag);
+      t.amp += 2 * ROOM.smooth * (p.amp - t.amp);
+      t.exc += 2 * ROOM.smooth * (p.excessDb - t.exc);
+    } else if (!t) {
+      tracks.push({ id: nextId++, lag: p.lag, amp: p.amp, exc: p.excessDb, born: now, seen: 1, miss: 0, confirmed: false, hit: true });
+    }
+  }
+  const live = [];
+  for (const t of tracks) {
+    if (!t.hit) t.miss++;
+    const age = now - t.born + 1;
+    if (!t.confirmed && age >= ROOM.confirmSeconds * per && t.seen >= ROOM.holdRatio * age) t.confirmed = true;
+    if (t.miss <= (t.confirmed ? ROOM.dropSeconds : ROOM.gapSeconds) * per) live.push(t);
+  }
+  // two tracks within the merge distance are one: the stronger stays and takes the older life
+  const out = [];
+  for (const t of live.sort((a, b) => weight(b) - weight(a))) {
+    const big = out.find((q) => Math.abs(q.lag - t.lag) <= close);
+    if (!big) out.push(t);
+    else { big.born = Math.min(big.born, t.born); big.confirmed ||= t.confirmed; }
+  }
+  // Limit: at most ROOM.count tracks; a full list keeps the strongest, confirmed first
+  out.sort((a, b) => b.confirmed - a.confirmed || b.amp - a.amp);
+  return { tracks: out.slice(0, ROOM.count), trackId: nextId };
+}
+
+const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0, late: 0, tracks: [], trackId: 0 });
 
 // One chirp period of mic samples in, detections out. The direct speaker-to-mic peak is the time zero,
 // so no output or input latency is ever assumed. `directPathM` is the speaker-to-mic distance.
@@ -450,8 +504,9 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = R
     const stable = apart(peak, state.candidate) <= 1 ? state.stable + 1 : 1;
     if (stable < 5) return none({ ...state, candidate: peak, stable }, 'locking');
     return none({
-      lag0: peak, off: 0, n: 0, late: 0, room: [],
+      lag0: peak, off: 0, n: 0, late: 0, tracks: [], trackId: 0,
       bgRe: rotate(mf.re, peak), bgIm: rotate(mf.im, peak), calib: new Float64Array(n),
+      slowRe: rotate(mf.re, peak), slowIm: rotate(mf.im, peak),
     }, 'calibrating');
   }
 
@@ -469,10 +524,15 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = R
   const res = Float64Array.from(cr, (v, i) => Math.hypot(v - state.bgRe[i], ci[i] - state.bgIm[i]));
   const calibrating = state.n < RANGE.calibFrames;
   const alpha = calibrating ? 0.2 : RANGE.alpha;
+  // the slow profile is a plain mean until it has seen about 10 s, then a running one: a lump left by something that moved
+  // while the room was being learned is diluted instead of standing as a steady echo
+  const slowAlpha = Math.max(ROOM.slowAlpha, 1 / (state.n + 2));
   const next = {
     ...state, off: 0, n: state.n + 1, late: state.late + step,
     bgRe: state.bgRe.map((v, i) => v + alpha * (cr[i] - v)),
     bgIm: state.bgIm.map((v, i) => v + alpha * (ci[i] - v)),
+    slowRe: state.slowRe.map((v, i) => v + slowAlpha * (cr[i] - v)),
+    slowIm: state.slowIm.map((v, i) => v + slowAlpha * (ci[i] - v)),
     calib: calibrating && state.n >= 10 ? state.calib.map((v, i) => Math.max(v, res[i])) : state.calib,
   };
   const profile = { re: cr, im: ci };
@@ -498,9 +558,10 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = R
     if (f.amp > found[0].amp * 0.18 && hits.every((h) => Math.abs(h.lag - f.lag) >= 24 && f.amp > 2 * h.amp * sidelobe[Math.abs(h.lag - f.lag)])) hits.push(f);
   }
 
-  // Steady echoes are the peaks of the learned background. One counts once it has stayed put for steadySeconds,
-  // and never while something is moving at that lag (a hand being slowly absorbed into the background is still moving).
-  const clean = withoutDirect(next.bgRe, next.bgIm, tx);
+  // Steady echoes are the peaks of the slow background (about 10 s), followed as tracks. A peak counts only while the 2 s
+  // background still agrees with the slow one at that lag (a wall that has gone, or a hand being absorbed, shows as a difference),
+  // and never while something is moving there.
+  const clean = withoutDirect(next.slowRe, next.slowIm, tx);
   const bg = Float64Array.from(clean.re, (v, i) => Math.hypot(v, clean.im[i]));
   const { acf, guard: g } = shape(tx), need = Math.max(noise * 10 ** (ROOM.minDb / 20), Math.hypot(next.bgRe[0], next.bgIm[0]) * 10 ** (ROOM.directDb / 20)), peaks = [];
   for (let i = Math.max(2, g + 1); i < n / 2 - 1; i++) {
@@ -509,23 +570,13 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = R
     if (m > ROOM.max) break;
     if (bg[i] < need || bg[i] < bg[i - 1] || bg[i] < bg[i + 1]) continue;
     if ([-3, -2, -1, 0, 1, 2, 3].some((d) => res[i + d] > limit(i + d))) continue;
-    peaks.push({ lag: i, amp: bg[i], re: clean.re[i], im: clean.im[i] });
+    if (Math.hypot(next.bgRe[i] - next.slowRe[i], next.bgIm[i] - next.slowIm[i]) > ROOM.agree * bg[i]) continue;
+    peaks.push({ lag: i, amp: bg[i], excessDb: 2 * db(bg[i] / noise) });
   }
-  peaks.sort((a, b) => b.amp - a.amp);
-  const kept = [];
-  for (const p of peaks) {
-    // an echo that a stronger one's own sidelobe (with 3.5 dB to spare) could produce is not reported
-    if (kept.every((q) => p.amp > 1.5 * q.amp * acf[Math.abs(q.lag - p.lag)])) kept.push(p);
-  }
-  next.room = kept.map((p) => {
-    const old = state.room.find((c) => Math.abs(c.lag - p.lag) <= ROOM.cell);
-    // a still reflector keeps its complex value; a lump left by something moving about changes with every pass
-    if (old && Math.hypot(p.re - old.re, p.im - old.im) <= ROOM.change * old.amp) return { ...p, re: old.re, im: old.im, frames: old.frames + 1 };
-    return { ...p, frames: 1 };
-  });
-  const steady = Math.ceil(ROOM.steadySeconds * fs / n);
-  const room = next.room.filter((c) => c.frames >= steady).slice(0, ROOM.count)
-    .map((c) => ({ range: metres(c.lag), excessDb: 2 * db(c.amp / noise) }));
+  const per = fs / n, close = Math.ceil(ROOM.mergeM * 2 / C * fs);
+  Object.assign(next, trackStep(state.tracks, state.trackId, peaks, state.n, per, close, acf));
+  const room = next.tracks.filter((t) => t.confirmed).sort((a, b) => b.amp - a.amp).slice(0, ROOM.count)
+    .map((t) => ({ id: t.id, range: metres(t.lag), excessDb: t.exc, heldS: (state.n - t.born) / per }));
   // blindM: nearer than this the direct sound's own sidelobes hide a steady echo, so none is looked for
   return { state: next, hits, room, profile, status: 'live', blindM: metres(g) };
 }
