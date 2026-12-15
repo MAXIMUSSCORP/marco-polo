@@ -1,0 +1,333 @@
+export const C = 343;
+export const RANGE_PERIOD = 2048;
+const TAU = 2 * Math.PI;
+const db = (ratio) => 10 * Math.log10(ratio);
+
+function median(values) {
+  const s = Float64Array.from(values).sort();
+  return s.length ? s[s.length >> 1] : 0;
+}
+
+export function fft(re, im, inverse = false) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      [re[i], re[j]] = [re[j], re[i]];
+      [im[i], im[j]] = [im[j], im[i]];
+    }
+  }
+  for (let len = 2; len <= n; len *= 2) {
+    const a = (inverse ? TAU : -TAU) / len;
+    for (let k = 0; k < len / 2; k++) {
+      const wr = Math.cos(a * k), wi = Math.sin(a * k);
+      for (let i = k; i < n; i += len) {
+        const j = i + len / 2;
+        const tr = re[j] * wr - im[j] * wi, ti = re[j] * wi + im[j] * wr;
+        re[j] = re[i] - tr; im[j] = im[i] - ti;
+        re[i] += tr; im[i] += ti;
+      }
+    }
+  }
+  if (inverse) for (let i = 0; i < n; i++) { re[i] /= n; im[i] /= n; }
+}
+
+const filters = new Map();
+function lowpass(fs, decim) {
+  const key = `${fs}:${decim}`;
+  if (!filters.has(key)) {
+    const n = 16 * decim, h = new Float64Array(n);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i - (n - 1) / 2, x = TAU * 450 * t / fs;
+      h[i] = (x ? Math.sin(x) / x : 1) * (0.54 - 0.46 * Math.cos(TAU * i / (n - 1)));
+      sum += h[i];
+    }
+    for (let i = 0; i < n; i++) h[i] /= sum;
+    filters.set(key, h);
+  }
+  return filters.get(key);
+}
+
+// Complex baseband at about 1 kHz. n0 is the absolute index of x[0], so that
+// streaming callers keep phase: drop `consumed` samples, add it to n0, repeat.
+export function demodulate(x, fs, fc, n0 = 0) {
+  const decim = Math.round(fs / 1000), h = lowpass(fs, decim);
+  const count = x.length < h.length ? 0 : Math.floor((x.length - h.length) / decim) + 1;
+  const re = new Float64Array(count), im = new Float64Array(count);
+  const consumed = count * decim;
+  const used = count ? consumed - decim + h.length : 0;
+  const mr = new Float64Array(used), mi = new Float64Array(used);
+  const step = fc / fs;
+  for (let n = 0; n < used; n++) {
+    const a = -TAU * (((n0 + n) * step) % 1);
+    mr[n] = x[n] * Math.cos(a);
+    mi[n] = x[n] * Math.sin(a);
+  }
+  for (let k = 0; k < count; k++) {
+    let r = 0, i = 0;
+    for (let t = 0, n = k * decim; t < h.length; t++, n++) {
+      r += h[t] * mr[n];
+      i += h[t] * mi[n];
+    }
+    re[k] = r;
+    im[k] = i;
+  }
+  return { re, im, rate: fs / decim, consumed };
+}
+
+export function unwrap(phase) {
+  const out = Float64Array.from(phase);
+  for (let i = 1; i < out.length; i++) {
+    out[i] -= TAU * Math.round((out[i] - out[i - 1]) / TAU);
+  }
+  return out;
+}
+
+export const DOPPLER = {
+  guardHz: 12,      // leakage and still objects live here, so |v| under about 0.11 m/s is invisible
+  maxHz: 350,       // flat part of the low-pass
+  marginDb: 15,     // over the median of this frame
+  calibMarginDb: 6, // over the still-room maximum of the same bin
+  minCarrierDb: 30,
+};
+
+// re/im: a power-of-two frame of baseband. calib: per-bin still-room power, same indexing as `power`.
+export function dopplerFrame(re, im, rate, fc, calib = null) {
+  const n = re.length;
+  const win = Float64Array.from(re, (_, i) => 0.5 - 0.5 * Math.cos(TAU * i / n));
+  let wsum = 0, mr = 0, mi = 0;
+  for (let i = 0; i < n; i++) { wsum += win[i]; mr += win[i] * re[i]; mi += win[i] * im[i]; }
+  const carrier = mr * mr + mi * mi;
+  mr /= wsum; mi /= wsum;
+  const xr = Float64Array.from(re, (v, i) => (v - mr) * win[i]);
+  const xi = Float64Array.from(im, (v, i) => (v - mi) * win[i]);
+  fft(xr, xi);
+  const power = Float64Array.from(xr, (v, i) => v * v + xi[i] * xi[i]);
+
+  const band = [];
+  for (let k = 0; k < n; k++) {
+    const f = (k < n / 2 ? k : k - n) * rate / n;
+    if (Math.abs(f) > DOPPLER.guardHz && Math.abs(f) <= DOPPLER.maxHz) band.push([k, f]);
+  }
+  const floor = median(band.map(([k]) => power[k])) + 1e-30;
+  const carrierDb = db(carrier / floor);
+  const hits = [];
+  if (carrierDb >= DOPPLER.minCarrierDb) {
+    for (const [k, f] of band) {
+      const threshold = Math.max(
+        floor * 10 ** (DOPPLER.marginDb / 10),
+        calib ? calib[k] * 10 ** (DOPPLER.calibMarginDb / 10) : 0,
+      );
+      // positive Doppler shift = path getting shorter = moving toward the laptop
+      if (power[k] > threshold) hits.push({ velocity: f * C / (2 * fc), excessDb: db(power[k] / threshold) });
+    }
+  }
+  return { power, hits, carrierDb };
+}
+
+// Algebraic (Kasa) circle fit, in coordinates centred on the mean.
+function fitCircle(u, v) {
+  let suu = 0, svv = 0, suv = 0, a = 0, b = 0;
+  for (let i = 0; i < u.length; i++) {
+    const uu = u[i] * u[i], vv = v[i] * v[i];
+    suu += uu; svv += vv; suv += u[i] * v[i];
+    a += u[i] * (uu + vv); b += v[i] * (uu + vv);
+  }
+  const det = suu * svv - suv * suv;
+  if (det <= 1e-9 * suu * svv) return null;
+  const cu = (a * svv - b * suv) / (2 * det), cv = (b * suu - a * suv) / (2 * det);
+  return { cu, cv, r: Math.sqrt(cu * cu + cv * cv + (suu + svv) / u.length) };
+}
+
+// re/im: slow baseband (about 20 Hz). bpm is null unless a clear periodic motion stands above the noise.
+export function breathing(re, im, rate) {
+  const no = (reason) => ({ bpm: null, wave: null, reason });
+  const n = re.length, seconds = n / rate;
+  if (seconds < 20) return no('collecting');
+
+  let mx = 0, my = 0;
+  for (let i = 0; i < n; i++) { mx += re[i] / n; my += im[i] / n; }
+  const u = Float64Array.from(re, (x) => x - mx), v = Float64Array.from(im, (y) => y - my);
+  let suu = 0, svv = 0, suv = 0;
+  for (let i = 0; i < n; i++) { suu += u[i] * u[i]; svv += v[i] * v[i]; suv += u[i] * v[i]; }
+  const rms = Math.sqrt((suu + svv) / n);
+
+  // Second differences cancel slow motion, leaving the noise (|.|^2 of white noise is 6 sigma^2, median ln2 of mean).
+  const d2 = [];
+  for (let i = 1; i < n - 1; i++) {
+    d2.push((u[i + 1] - 2 * u[i] + u[i - 1]) ** 2 + (v[i + 1] - 2 * v[i] + v[i - 1]) ** 2);
+  }
+  const sigma = Math.sqrt(median(d2) / (6 * Math.LN2));
+  if (!(rms > 4 * sigma)) return no('no motion above the noise');
+  if (rms > 0.5 * Math.hypot(mx, my)) return no('signal unstable or too much movement');
+
+  const axis = 0.5 * Math.atan2(2 * suv, suu - svv);
+  let wave = Float64Array.from(u, (x, i) => x * Math.cos(axis) + v[i] * Math.sin(axis));
+  const span = Math.max(...wave) - Math.min(...wave);
+  const fit = fitCircle(u, v);
+  // Only a visibly curved arc locates the circle's centre; otherwise the projection is already proportional to phase.
+  if (fit && fit.r < span) {
+    wave = unwrap(Array.from(u, (x, i) => Math.atan2(v[i] - fit.cv, x - fit.cu)));
+  }
+  const mean = wave.reduce((s, x) => s + x, 0) / n;
+  wave = wave.map((x) => x - mean);
+
+  const x = wave.map((s, i) => s * (0.5 - 0.5 * Math.cos(TAU * i / n)));
+  const df = 0.005, spec = [];
+  for (let k = 6; k <= 600; k++) {
+    const f = k * df;
+    let r = 0, q = 0;
+    for (let i = 0; i < n; i++) {
+      r += x[i] * Math.cos(TAU * f * i / rate);
+      q += x[i] * Math.sin(TAU * f * i / rate);
+    }
+    spec.push({ f, p: r * r + q * q });
+  }
+  const peak = spec.reduce((a, b) => (b.p > a.p ? b : a));
+  if (peak.f < 0.1 || peak.f > 0.6) return no('no steady breathing rhythm');
+  let near = 0, total = 0;
+  for (const s of spec) {
+    total += s.p;
+    if (Math.abs(s.f - peak.f) <= 2 / seconds) near += s.p;
+  }
+  if (near < 0.5 * total) return no('no steady breathing rhythm');
+  return { bpm: 60 * peak.f, wave, reason: '' };
+}
+
+export function makeChirp(fs, { period = RANGE_PERIOD, duration = 0.01, f0 = 18000, f1 = 20500 } = {}) {
+  const out = new Float32Array(period), n = Math.round(duration * fs), edge = n / 8;
+  for (let i = 0; i < n; i++) {
+    const t = i / fs;
+    const d = Math.min(i, n - 1 - i);
+    const taper = d < edge ? 0.5 - 0.5 * Math.cos(Math.PI * d / edge) : 1;
+    out[i] = taper * Math.sin(TAU * (f0 * t + (f1 - f0) * t * t / (2 * duration)));
+  }
+  return out;
+}
+
+// Circular, complex (analytic) correlation of one period with the transmitted loop.
+export function matchedFilter(x, tx) {
+  const n = tx.length;
+  const re = Float64Array.from(x), im = new Float64Array(n);
+  const tr = Float64Array.from(tx), ti = new Float64Array(n);
+  fft(re, im);
+  fft(tr, ti);
+  for (let k = 0; k < n; k++) {
+    const gain = k === 0 || k === n / 2 ? 1 : k < n / 2 ? 2 : 0;
+    const r = re[k] * tr[k] + im[k] * ti[k], i = im[k] * tr[k] - re[k] * ti[k];
+    re[k] = gain * r;
+    im[k] = gain * i;
+  }
+  fft(re, im, true);
+  return { re, im };
+}
+
+export const RANGE = {
+  min: 0.15, max: 1.5,  // metres
+  lockRatio: 10,        // direct peak over the median of the profile; noise alone reaches about 3
+  calibFrames: 30,
+  alpha: 0.02,          // background EMA; a held-still hand fades with a time constant of about 2 s
+  marginTimes: 5,       // amplitude over the median residual
+  calibTimes: 2,        // amplitude over the still-room maximum at the same lag
+};
+
+const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0 });
+
+// One chirp period of mic samples in, detections out. The direct speaker-to-mic peak is the time zero,
+// so no output or input latency is ever assumed. `directPathM` is the speaker-to-mic distance.
+export function rangeStep(state, segment, tx, fs, directPathM = 0) {
+  state = state ?? unlocked();
+  const n = tx.length;
+  const mf = matchedFilter(segment, tx);
+  const mag = Float64Array.from(mf.re, (v, i) => Math.hypot(v, mf.im[i]));
+  let peak = 0;
+  for (let i = 1; i < n; i++) if (mag[i] > mag[peak]) peak = i;
+  const apart = (a, b) => Math.min(Math.abs(a - b), n - Math.abs(a - b));
+  const none = (next, status) => ({ state: next, hits: [], status });
+
+  const heard = mag[peak] > RANGE.lockRatio * median(mag);
+  if (state.lag0 !== null && (!heard || apart(peak, state.lag0) > 2)) {
+    const off = state.off + 1;
+    return none(off >= 3 ? unlocked() : { ...state, off }, heard ? 'locking' : 'no-signal');
+  }
+  if (!heard) return none(unlocked(), 'no-signal');
+
+  const rotate = (a, by) => Float64Array.from(a, (_, i) => a[(i + by) % n]);
+  if (state.lag0 === null) {
+    const stable = apart(peak, state.candidate) <= 1 ? state.stable + 1 : 1;
+    if (stable < 5) return none({ ...state, candidate: peak, stable }, 'locking');
+    return none({
+      lag0: peak, off: 0, n: 0,
+      bgRe: rotate(mf.re, peak), bgIm: rotate(mf.im, peak), calib: new Float64Array(n),
+    }, 'calibrating');
+  }
+
+  // lag0 stays fixed while locked: moving it by one sample would turn the carrier phase and fake an echo.
+  const cr = rotate(mf.re, state.lag0), ci = rotate(mf.im, state.lag0);
+  const res = Float64Array.from(cr, (v, i) => Math.hypot(v - state.bgRe[i], ci[i] - state.bgIm[i]));
+  const calibrating = state.n < RANGE.calibFrames;
+  const alpha = calibrating ? 0.2 : RANGE.alpha;
+  const next = {
+    ...state, off: 0, n: state.n + 1,
+    bgRe: state.bgRe.map((v, i) => v + alpha * (cr[i] - v)),
+    bgIm: state.bgIm.map((v, i) => v + alpha * (ci[i] - v)),
+    calib: calibrating && state.n >= 10 ? state.calib.map((v, i) => Math.max(v, res[i])) : state.calib,
+  };
+  if (calibrating) return none(next, 'calibrating');
+
+  const metres = (lag) => (lag * C / fs + directPathM) / 2;
+  const floor = RANGE.marginTimes * median(res);
+  const found = [];
+  for (let i = 1; i < n / 2; i++) {
+    const m = metres(i);
+    if (m < RANGE.min || m > RANGE.max) continue;
+    const threshold = Math.max(floor, RANGE.calibTimes * state.calib[i]);
+    if (res[i] > threshold && res[i] >= res[i - 1] && res[i] >= res[i + 1]) {
+      found.push({ lag: i, range: m, amp: res[i], excessDb: 2 * db(res[i] / threshold) });
+    }
+  }
+  found.sort((a, b) => b.amp - a.amp);
+  const hits = [];
+  for (const f of found) {
+    // within 24 samples is one echo; 15 dB under the strongest is as likely a chirp sidelobe as an object
+    if (f.amp > found[0].amp * 0.18 && hits.every((h) => Math.abs(h.lag - f.lag) >= 24)) hits.push(f);
+  }
+  return { state: next, hits, status: 'live' };
+}
+
+// Power of one frequency, Hann windowed so that speech and hum do not leak in.
+export function tonePower(x, fs, f, start = 0, length = x.length) {
+  const k = 2 * Math.cos(TAU * f / fs);
+  let s1 = 0, s2 = 0;
+  for (let i = 0; i < length; i++) {
+    const s = x[start + i] * (0.5 - 0.5 * Math.cos(TAU * i / length)) + k * s1 - s2;
+    s2 = s1;
+    s1 = s;
+  }
+  return (s1 * s1 + s2 * s2 - k * s1 * s2) / (length * length);
+}
+
+export const MIN_SNR_DB = 40; // measured about 80 dB on the dev laptop; echoes sit far below the direct tone
+
+// rec starts with `quiet` samples of silence, followed by each tone in turn at an unknown latency.
+export function pickCarrier(rec, fs, freqs, quiet) {
+  const win = Math.round(fs / 10);
+  const starts = [];
+  for (let s = 0; s + win <= rec.length; s += win) {
+    // all-zero blocks mean the mic was not delivering yet, not that the room was silent
+    if (rec.subarray(s, s + win).some((v) => v !== 0)) starts.push(s);
+  }
+  const before = starts.filter((s) => s + win <= quiet);
+  const all = freqs.map((freq) => {
+    if (before.length < 3) return { freq, snrDb: 0 };
+    const noise = median(before.map((s) => tonePower(rec, fs, freq, s, win)));
+    // third largest window: the tone must last 0.3 s, a click must not count
+    const top = starts.map((s) => tonePower(rec, fs, freq, s, win)).sort((a, b) => b - a)[2];
+    return { freq, snrDb: db((top + 1e-30) / (noise + 1e-30)) };
+  });
+  const best = all.reduce((a, b) => (b.snrDb > a.snrDb ? b : a));
+  return { freq: best.freq, snrDb: best.snrDb, ok: best.snrDb >= MIN_SNR_DB, all };
+}

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ultrasound sonar</title>
+<style>
+  body { background: #000; color: #fff; font: 16px system-ui, sans-serif; margin: 16px; }
+  canvas { display: block; max-width: 100%; border: 1px solid #fff; }
+</style>
+<p>
+  <button id="start">Start</button>
+  <label><input type="radio" name="mode" value="doppler" checked> Doppler</label>
+  <label><input type="radio" name="mode" value="breathing"> Breathing</label>
+  <label><input type="radio" name="mode" value="range"> Range</label>
+</p>
+<p id="status" role="status">Press Start. The laptop plays a high tone through its speakers and listens with its mic. Audio stays on this computer.</p>
+<p id="diag"></p>
+<section id="doppler">
+  <canvas width="900" height="400" aria-label="Velocity over time"></canvas>
+  <p id="doppler-caption">Velocity over time. Above the middle: toward the laptop. Below: away.</p>
+</section>
+<section id="breathing" hidden>
+  <canvas width="900" height="400" aria-label="Chest movement over the last 30 seconds"></canvas>
+  <p>Chest movement over the last 30 seconds, not to scale. Sit still about 0.5 m away.</p>
+</section>
+<section id="range" hidden>
+  <canvas width="900" height="400" aria-label="Distance over time"></canvas>
+  <p>Distance over time, 0 at the bottom to 1.5 m at the top. Only things that moved recently show.</p>
+</section>
+<script type="module" src="app.js"></script>
+</html>

@@ -1,0 +1,225 @@
+// Every signal here is simulated, with a known answer.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  C, RANGE_PERIOD, fft, demodulate, unwrap, dopplerFrame, breathing,
+  makeChirp, matchedFilter, rangeStep, pickCarrier,
+} from './dsp.js';
+
+const FS = 48000, FC = 19000, TAU = 2 * Math.PI;
+const LEAK = 0.5, ECHO = 0.005, NOISE = 0.001;
+
+function rng(seed) {
+  let s = seed >>> 0;
+  const u = () => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) + 1) / 4294967297;
+  return () => Math.sqrt(-2 * Math.log(u())) * Math.cos(TAU * u());
+}
+
+// distance(t) in metres, or null for no moving target
+function scene({ seconds, distance = null, leak = LEAK, noise = NOISE, fs = FS, seed = 1 }) {
+  const g = rng(seed), x = new Float32Array(Math.round(seconds * fs));
+  for (let n = 0; n < x.length; n++) {
+    const t = n / fs, w = TAU * FC * t;
+    let v = leak * Math.cos(w + 0.7) + (leak ? 0.02 * Math.cos(w + 2.1) : 0) + noise * g();
+    if (distance) v += ECHO * Math.cos(w - TAU * FC * 2 * distance(t) / C);
+    x[n] = v;
+  }
+  return x;
+}
+
+function dopplerHits(x, fs = FS) {
+  const bb = demodulate(x, fs, FC);
+  const frames = [];
+  for (let i = 0; i + 256 <= bb.re.length; i += 64) {
+    frames.push(dopplerFrame(bb.re.subarray(i, i + 256), bb.im.subarray(i, i + 256), bb.rate, FC).hits);
+  }
+  return frames;
+}
+
+const strongest = (hits) => hits.reduce((a, b) => (b.excessDb > a.excessDb ? b : a));
+
+test('fft finds a complex tone and inverts', () => {
+  const re = Float64Array.from({ length: 64 }, (_, n) => Math.cos(TAU * 5 * n / 64));
+  const im = Float64Array.from({ length: 64 }, (_, n) => Math.sin(TAU * 5 * n / 64));
+  const re0 = re.slice();
+  fft(re, im);
+  assert.ok(Math.abs(re[5] - 64) < 1e-9 && Math.abs(re[59]) < 1e-9);
+  fft(re, im, true);
+  assert.ok(re.every((v, i) => Math.abs(v - re0[i]) < 1e-9));
+});
+
+test('unwrap removes 2 pi jumps', () => {
+  const truth = Array.from({ length: 100 }, (_, i) => i * 0.3);
+  const out = unwrap(truth.map((p) => Math.atan2(Math.sin(p), Math.cos(p))));
+  assert.ok(out.every((v, i) => Math.abs(v - truth[i]) < 1e-9));
+});
+
+for (const [v, fs] of [[0.5, 48000], [-1.0, 48000], [0.3, 44100]]) {
+  test(`doppler: ${v} m/s toward the laptop at ${fs} Hz`, () => {
+    const frames = dopplerHits(scene({ seconds: 1, fs, distance: (t) => 0.8 - v * t }), fs);
+    for (const hits of frames) {
+      assert.ok(hits.length, 'target detected');
+      assert.ok(Math.abs(strongest(hits).velocity - v) < 0.05, `got ${strongest(hits).velocity}`);
+      assert.ok(hits.every((h) => Math.sign(h.velocity) === Math.sign(v)), 'no wrong-sign arc');
+    }
+  });
+}
+
+test('doppler: still room, strong leakage, noise: nothing', () => {
+  assert.deepEqual(dopplerHits(scene({ seconds: 10 })).flat(), []);
+});
+
+test('doppler: pure noise, no carrier: nothing', () => {
+  assert.deepEqual(dopplerHits(scene({ seconds: 10, leak: 0, seed: 7 })).flat(), []);
+});
+
+test('doppler: calibrated floor hides a steady interferer', () => {
+  const x = scene({ seconds: 1 });
+  for (let n = 0; n < x.length; n++) x[n] += 0.002 * Math.cos(TAU * (FC + 60) * n / FS);
+  const bb = demodulate(x, FS, FC);
+  const a = dopplerFrame(bb.re.subarray(0, 256), bb.im.subarray(0, 256), bb.rate, FC);
+  assert.ok(a.hits.length > 0);
+  const b = dopplerFrame(bb.re.subarray(64, 320), bb.im.subarray(64, 320), bb.rate, FC, a.power);
+  assert.equal(b.hits.length, 0);
+});
+
+// Same averaging the page does: 1 kHz baseband down to 20 Hz.
+function slow(x) {
+  const bb = demodulate(x, FS, FC), n = Math.floor(bb.re.length / 50);
+  const re = new Float64Array(n), im = new Float64Array(n);
+  for (let i = 0; i < n * 50; i++) {
+    re[(i / 50) | 0] += bb.re[i] / 50;
+    im[(i / 50) | 0] += bb.im[i] / 50;
+  }
+  return breathing(re, im, bb.rate / 50);
+}
+
+for (const [bpm, mm] of [[15, 4], [24, 2], [12, 0.3]]) {
+  test(`breathing: ${bpm} per minute, ${mm} mm chest movement`, () => {
+    const x = scene({ seconds: 30, distance: (t) => 0.5 + (mm / 1000) * Math.sin(TAU * (bpm / 60) * t) });
+    const r = slow(x);
+    assert.ok(r.bpm !== null, r.reason);
+    assert.ok(Math.abs(r.bpm - bpm) < 1, `got ${r.bpm}`);
+    assert.ok(r.wave.length > 0);
+  });
+}
+
+test('breathing: still room, pure noise, one step, steady drift: no figure', () => {
+  assert.equal(slow(scene({ seconds: 30 })).bpm, null);
+  assert.equal(slow(scene({ seconds: 30, leak: 0, seed: 9 })).bpm, null);
+  assert.equal(slow(scene({ seconds: 30, distance: (t) => (t < 14 ? 0.5 : 0.53) })).bpm, null);
+  assert.equal(slow(scene({ seconds: 30, distance: (t) => 0.5 + 0.0002 * t })).bpm, null);
+});
+
+test('breathing: too little data: no figure', () => {
+  assert.equal(slow(scene({ seconds: 8, distance: (t) => 0.5 + 0.004 * Math.sin(TAU * 0.25 * t) })).bpm, null);
+});
+
+// One chirp period as the mic hears it: the loop delayed by each path (circular, fractional samples).
+function periods(tx, paths, { frames, noise = 0.001, seed = 3 }) {
+  const N = tx.length, re = Float64Array.from(tx), im = new Float64Array(N);
+  fft(re, im);
+  const sr = new Float64Array(N), si = new Float64Array(N);
+  for (const [amp, delay] of paths) {
+    for (let k = 0; k < N; k++) {
+      const f = k <= N / 2 ? k : k - N, a = -TAU * f * delay / N;
+      sr[k] += amp * (re[k] * Math.cos(a) - im[k] * Math.sin(a));
+      si[k] += amp * (re[k] * Math.sin(a) + im[k] * Math.cos(a));
+    }
+  }
+  fft(sr, si, true);
+  const g = rng(seed);
+  return Array.from({ length: frames }, () => Float32Array.from(sr, (v) => v + noise * g()));
+}
+
+const tx = makeChirp(FS);
+const lag = (metres) => 2 * metres / C * FS;
+const room = (latency) => [[0.3, latency], [0.02, latency + lag(0.45)], [0.01, latency + lag(1.3)]];
+
+function run(segments, state) {
+  const out = [];
+  for (const s of segments) {
+    const r = rangeStep(state, s, tx, FS);
+    state = r.state;
+    out.push(r);
+  }
+  return { out, state };
+}
+
+test('chirp: stays inside its band and starts and ends at zero', () => {
+  assert.equal(tx.length, RANGE_PERIOD);
+  assert.ok(Math.abs(tx[0]) < 1e-9);
+  const re = Float64Array.from(tx), im = new Float64Array(tx.length);
+  fft(re, im);
+  const p = (f) => { const k = Math.round(f * tx.length / FS); return re[k] ** 2 + im[k] ** 2; };
+  assert.ok(p(15000) < p(19250) * 1e-4);
+});
+
+test('matched filter peaks at the delay', () => {
+  const m = matchedFilter(periods(tx, [[1, 700]], { frames: 1, noise: 0 })[0], tx);
+  const mags = Array.from(m.re, (v, i) => Math.hypot(v, m.im[i]));
+  assert.equal(mags.indexOf(Math.max(...mags)), 700);
+});
+
+for (const metres of [0.3, 0.6, 1.0]) {
+  for (const latency of [37, 2030]) {
+    test(`range: target at ${metres} m, unknown latency ${latency} samples`, () => {
+      const cal = run(periods(tx, room(latency), { frames: 40 }), null);
+      assert.equal(cal.out.at(-1).status, 'live');
+      const seen = run(periods(tx, [...room(latency), [0.004, latency + lag(metres)]], { frames: 5, seed: 4 }), cal.state);
+      for (const r of seen.out) {
+        assert.ok(r.hits.length, 'target detected');
+        assert.ok(Math.abs(strongest(r.hits).range - metres) < 0.04, `got ${strongest(r.hits).range}`);
+      }
+    });
+  }
+}
+
+test('range: static scene gives nothing', () => {
+  const r = run(periods(tx, room(500), { frames: 120 }), null);
+  assert.deepEqual(r.out.flatMap((o) => o.hits), []);
+});
+
+test('range: pure noise never locks and gives nothing', () => {
+  const r = run(periods(tx, [], { frames: 80 }), null);
+  assert.ok(r.out.every((o) => o.status === 'no-signal' && o.hits.length === 0));
+});
+
+test('range: a jump in latency recalibrates and draws nothing meanwhile', () => {
+  const a = run(periods(tx, room(500), { frames: 40 }), null);
+  const b = run(periods(tx, room(900), { frames: 60, seed: 5 }), a.state);
+  assert.deepEqual(b.out.flatMap((o) => o.hits), []);
+  assert.equal(b.out.at(-1).status, 'live');
+});
+
+const FREQS = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
+
+// 1 s quiet, then each tone for 0.4 s with a 0.1 s gap, all late by an unknown latency.
+function sweep(gains, latency, seed = 11) {
+  const g = rng(seed), x = new Float32Array(Math.round(6.5 * FS));
+  for (let n = 0; n < x.length; n++) {
+    x[n] = 0.0005 * g();
+    const t = n / FS - latency - 1, i = Math.floor(t / 0.5);
+    if (t >= 0 && i < FREQS.length && t - i * 0.5 < 0.4) x[n] += gains[i] * Math.sin(TAU * FREQS[i] * t);
+  }
+  return x;
+}
+
+test('self-test picks the strongest carrier whatever the latency', () => {
+  const gains = [0.1, 0.12, 0.15, 0.3, 0.12, 0.08, 0.02, 0.01, 0.005];
+  for (const latency of [0.01, 0.35]) {
+    const r = pickCarrier(sweep(gains, latency), FS, FREQS, FS);
+    assert.equal(r.freq, 19000);
+    assert.ok(r.ok && r.snrDb > 60, `snr ${r.snrDb}`);
+  }
+});
+
+test('self-test refuses when the tone is not heard, or the mic gives zeros', () => {
+  const none = pickCarrier(sweep(FREQS.map(() => 0), 0.1), FS, FREQS, FS);
+  assert.equal(none.ok, false);
+  assert.ok(none.snrDb < 20);
+  assert.equal(pickCarrier(new Float32Array(6 * FS), FS, FREQS, FS).ok, false);
+  const lateMic = sweep(FREQS.map(() => 0), 0.1);
+  lateMic.fill(0, 0, FS);
+  assert.equal(pickCarrier(lateMic, FS, FREQS, FS).ok, false);
+});
