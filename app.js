@@ -197,6 +197,7 @@ function startMode(s) {
   s.scanning = name === 'doppler' && !!s.dual && !s.demo;
   s.scan = { state: scanStart(), periods: 0, elapsed: 0 };
   s.scanned = null;
+  s.allWall = null;
   s.settle = 0;
   s.tone = name !== 'range';
   s.breath = name === 'breathing' || name === 'all';
@@ -689,7 +690,10 @@ function stageNow(name = mode()) {
 }
 
 function syncArcs(s) {
-  const echoes = s.room ?? [], wall = wallEcho(echoes), drawn = wall ? [wall] : [];
+  const echoes = s.room ?? [];
+  // All locks its wall once shown, as Doppler does after its scan: later track changes are ignored until the run ends.
+  if (s.mode === 'all' && !s.allWall) { const w = wallEcho(echoes); if (w) s.allWall = { ...w }; }
+  const wall = s.mode === 'all' ? s.allWall : wallEcho(echoes), drawn = wall ? [wall] : [];
   document.body.dataset.room = JSON.stringify(echoes.map((e) => [Math.round(e.range * 100) / 100, Math.round(e.excessDb)]));
   document.body.dataset.wall = wall ? JSON.stringify([Math.round(wall.range * 100) / 100, Math.round(wall.excessDb)]) : '';
   if (s.mode === 'breathing') return;
