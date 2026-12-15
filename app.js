@@ -9,6 +9,8 @@ import {
 } from './view.js';
 
 const LEVEL = 0.2;
+// With the tone, the chirp is quieter: tone-minus-chirp products land in the audible range, so the less of it the better. Raise it if the echoes get too weak.
+const CHIRP_GAIN = 0.12;
 const SWEEP = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 // Limit: speaker-to-mic distance not measured, so ranges read short by up to half of it; set after the tape check.
 const DIRECT_PATH_M = 0;
@@ -74,13 +76,13 @@ function fail(message) {
   show('failed', message);
 }
 
-function play(s, node, at, seconds) {
+function play(s, node, at, seconds, level = LEVEL) {
   const gain = s.ctx.createGain();
   node.connect(gain).connect(s.out);
   gain.gain.setValueAtTime(0, at);
-  gain.gain.linearRampToValueAtTime(LEVEL, at + 0.02);
+  gain.gain.linearRampToValueAtTime(level, at + 0.02);
   if (seconds) {
-    gain.gain.setValueAtTime(LEVEL, at + seconds - 0.02);
+    gain.gain.setValueAtTime(level, at + seconds - 0.02);
     gain.gain.linearRampToValueAtTime(0, at + seconds);
   }
   node.start(at);
@@ -228,7 +230,7 @@ function startMode(s) {
     nodes.push(new AudioBufferSourceNode(s.ctx, { buffer, loop: true }));
   }
   if (s.tone) nodes.push(new OscillatorNode(s.ctx, { frequency: s.fc }));
-  s.sounds = nodes.map((node) => ({ node, gain: play(s, node, s.ctx.currentTime) }));
+  s.sounds = nodes.map((node) => ({ node, gain: play(s, node, s.ctx.currentTime, 0, s.dual && node instanceof AudioBufferSourceNode ? CHIRP_GAIN : LEVEL) }));
 }
 
 function diagnose(s, channels) {
@@ -263,7 +265,7 @@ function onChunk(s, channels) {
   if (!s.demo) diagnose(s, channels);
   if (s.skip > 0) { s.skip -= x.length; return; }
   if (s.tone) onTone(s, x, channels[1]);
-  if (s.tx) onRange(s, x);
+  if (s.tx && session === s) onRange(s, x);
 }
 
 function onTone(s, x, y) {
@@ -305,7 +307,7 @@ function onFrame(s, frame, rate) {
     // a frame is 32 ms, so 60 frames is about 2 s of silence on the tone
     if (!s.toneLost) return;
     // in All the chirps may still be heard: the Doppler and breathing panels say so and empty, the range panel carries on
-    if (s.mode === 'all' && s.rdeaf <= 47) { vdots = []; strand = lastVel = null; } else fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
+    if (s.mode === 'all' && s.tx && s.rdeaf <= 47) { vdots = []; strand = lastVel = null; } else fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
     return;
   }
   if (s.doppler) {
@@ -353,6 +355,7 @@ function onRange(s, x) {
     if (s.trace?.state === 'recording' && s.trace.kind === 'range') traceRange(s, r);
     s.rangeStatus = r.status;
     s.room = r.status === 'live' ? r.room : [];
+    s.blindM = r.blindM;
     if (s.dual) {
       // the tone carries on whatever the chirps do: no failure, no say(), no clearing of the Doppler dots
       s.rdeaf = r.status === 'no-signal' ? s.rdeaf + 1 : 0;
@@ -772,7 +775,7 @@ const dopplerHead = (p, s, now) => {
 const breathHead = (p, s) => head(p, 'Breaths per minute', strand && !s.toneLost ? strand.bpm.toFixed(0) : undefined);
 
 function updateReadouts(s, now, name) {
-  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp === 'none' ? 'none' : s.room === null ? 'lost' : 'ok', step }));
+  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp === 'none' ? 'none' : s.room === null ? 'lost' : 'ok', step, blindM: s.blindM }));
   if (name === 'range') { rangeHead(s, now, 0.05); room(0.05); }
   else if (name === 'doppler') { dopplerHead('r', s, now); room(0.1); }
   else if (name === 'breathing') breathHead('r', s);

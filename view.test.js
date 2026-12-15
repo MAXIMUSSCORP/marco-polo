@@ -127,7 +127,11 @@ test('ROOM line: the layout wording', () => {
   assert.equal(roomLine({ ...live, step: 0.1, room: [{ range: 0.86, excessDb: 9 }, { range: 2.36, excessDb: 9 }] }), 'ROOM 2 steady echoes, 0.9 to 2.4 m');
   assert.equal(roomLine({ ...live, room: [{ range: 1, excessDb: 9 }, { range: 3.4, excessDb: 9 }] }), 'ROOM 1 steady echo at 1.00 m, 1 beyond 3 m not drawn');
   assert.equal(roomLine({ ...live, room: [{ range: 3.4, excessDb: 9 }] }), 'ROOM no steady echo, 1 beyond 3 m not drawn');
-  assert.equal(roomLine({ ...live, status: 'calibrating', room: [] }), 'ROOM learning');
+  assert.equal(roomLine({ ...live, blindM: 0.1, room: [] }), 'ROOM no steady echo', 'inside the nearest range there is nothing to say');
+  assert.equal(roomLine({ ...live, blindM: 1.0254, room: [] }), 'ROOM no steady echo, closer than 1.05 m not measured');
+  assert.equal(roomLine({ ...live, blindM: 0.443, step: 0.1, room: [{ range: 1.3, excessDb: 9 }, { range: 3.4, excessDb: 9 }] }), 'ROOM 1 steady echo at 1.3 m, 1 beyond 3 m not drawn, closer than 0.5 m not measured');
+  assert.equal(roomLine({ ...live, blindM: 1.0254, status: 'calibrating', room: [] }), 'ROOM learning');
+
   assert.equal(roomLine({ ...live, status: 'locking', room: [] }), 'ROOM learning');
   assert.equal(roomLine({ ...live, room: null, chirp: 'lost' }), "ROOM the mic can't pick out the chirp");
   assert.equal(roomLine({ ...live, room: [], chirp: 'none' }), 'ROOM no chirps: the tone is too low to leave room for them');

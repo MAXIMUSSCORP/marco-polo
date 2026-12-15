@@ -2,7 +2,8 @@
 const TAU = 2 * Math.PI;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
-export const STAGE_M = 3;           // the stage is fixed so that nothing rescales during a recording
+export const STAGE_M = 3;
+const RANGE_MIN = 0.15;           // the same as RANGE.min in dsp.js           // the stage is fixed so that nothing rescales during a recording
 export const FAN = 70 * Math.PI / 180;
 export const ARC_POOL = 900;
 
@@ -102,12 +103,13 @@ export function pickLabels(items, gap = 18) {
 }
 
 // chirp: 'ok', 'lost' (heard before, not now) or 'none' (the tone leaves no room to send one). room: null when lost.
-export function roomLine({ room, status, chirp, step }) {
+export function roomLine({ room, status, chirp, step, blindM = 0 }) {
   if (chirp === 'none') return 'ROOM no chirps: the tone is too low to leave room for them';
   if (chirp === 'lost' || room === null) return "ROOM the mic can't pick out the chirp";
   if (status !== 'live') return 'ROOM learning';
   const shown = room.filter((e) => e.range <= STAGE_M).map((e) => e.range).sort((a, b) => a - b);
-  const beyond = room.length - shown.length, tail = beyond ? `, ${beyond} beyond 3 m not drawn` : '';
+  const beyond = room.length - shown.length, blind = blindM > RANGE_MIN ? `, closer than ${digits(Math.ceil(blindM / step) * step, step)} m not measured` : '';
+  const tail = (beyond ? `, ${beyond} beyond 3 m not drawn` : '') + blind;
   if (!shown.length) return `ROOM no steady echo${tail}`;
   if (shown.length === 1) return `ROOM 1 steady echo at ${metresText(shown[0], step)}${tail}`;
   return `ROOM ${shown.length} steady echoes, ${digits(shown[0], step)} to ${metresText(shown.at(-1), step)}${tail}`;

@@ -365,6 +365,7 @@ export const RANGE = {
 
 export const ROOM = {
   minDb: 6,           // steady echo amplitude over the noise of one period (median residual); tune live
+  directDb: -90,      // and at least this far under the direct sound; -90 changes nothing. Raise it (say -45) if arcs sit just past the blind zone in open space
   max: 3,             // metres
   count: 8,
   steadySeconds: 2,   // an echo must hold still this long before it is reported
@@ -424,7 +425,7 @@ const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0, la
 // so no output or input latency is ever assumed. `directPathM` is the speaker-to-mic distance.
 // `dual` is what dualSignal returned when a tone is sent with the chirps (its `carrier` replaces the default one,
 // and its `tone` is blanked out of the matched filter). Besides `hits` (moving echoes) it returns `room`, the steady echoes
-// `{ range, excessDb }` (strongest first, excessDb over the noise of one period) and `profile`, this period's
+// `{ range, excessDb }` (strongest first, excessDb over the noise of one period), `blindM` (when live) and `profile`, this period's
 // matched-filter output with the direct sound at index 0 (null until locked).
 export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = RANGE.carrier, tone = null } = {}) {
   state = state ?? unlocked();
@@ -489,17 +490,18 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = R
     }
   }
   found.sort((a, b) => b.amp - a.amp);
-  const hits = [];
+  const hits = [], { acf: sidelobe } = shape(tx);
   for (const f of found) {
-    // within 24 samples is one echo; 15 dB under the strongest is as likely a chirp sidelobe as an object
-    if (f.amp > found[0].amp * 0.18 && hits.every((h) => Math.abs(h.lag - f.lag) >= 24)) hits.push(f);
+    // within 24 samples is one echo; 15 dB under the strongest is as likely the hand's own fading trail in the background as an object;
+    // and one a stronger hit's own chirp sidelobe (3.5 dB to spare) could make is not another
+    if (f.amp > found[0].amp * 0.18 && hits.every((h) => Math.abs(h.lag - f.lag) >= 24 && f.amp > 2 * h.amp * sidelobe[Math.abs(h.lag - f.lag)])) hits.push(f);
   }
 
   // Steady echoes are the peaks of the learned background. One counts once it has stayed put for steadySeconds,
   // and never while something is moving at that lag (a hand being slowly absorbed into the background is still moving).
   const clean = withoutDirect(next.bgRe, next.bgIm, tx);
   const bg = Float64Array.from(clean.re, (v, i) => Math.hypot(v, clean.im[i]));
-  const { acf, guard: g } = shape(tx), need = noise * 10 ** (ROOM.minDb / 20), peaks = [];
+  const { acf, guard: g } = shape(tx), need = Math.max(noise * 10 ** (ROOM.minDb / 20), Math.hypot(next.bgRe[0], next.bgIm[0]) * 10 ** (ROOM.directDb / 20)), peaks = [];
   for (let i = Math.max(2, g + 1); i < n / 2 - 1; i++) {
     const m = metres(i);
     if (m < RANGE.min) continue;
@@ -523,7 +525,8 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = R
   const steady = Math.ceil(ROOM.steadySeconds * fs / n);
   const room = next.room.filter((c) => c.frames >= steady).slice(0, ROOM.count)
     .map((c) => ({ range: metres(c.lag), excessDb: 2 * db(c.amp / noise) }));
-  return { state: next, hits, room, profile, status: 'live' };
+  // blindM: nearer than this the direct sound's own sidelobes hide a steady echo, so none is looked for
+  return { state: next, hits, room, profile, status: 'live', blindM: metres(g) };
 }
 
 // Power of one frequency, Hann windowed so that speech and hum do not leak in.

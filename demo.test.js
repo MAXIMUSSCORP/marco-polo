@@ -82,3 +82,19 @@ test('demo breathing: a steady rate the signal code can read', () => {
   }
   assert.ok(Math.abs(breathing(re, im, bb.rate / 50).bpm - 15) < 1);
 });
+
+// A chirp's sidelobes must not draw a second hand: one hand, one hit per period, at either end of the tone range.
+// (After the burst ends, the hand's fading trail in the learned background can still show for a second or two; that is not tested here.)
+for (const fc of [19000, 20000]) {
+  test(`dual chirps at tone ${fc}: one moving hand is never two hits`, () => {
+    const d = dualSignal(fc, FS), next = simulate('doppler', FS, d.tone);
+    let state = null, many = 0, seen = 0;
+    for (let p = 0; p < 11.5 * FS / 2048; p++) {
+      const r = rangeStep(state, next(), d.tx, FS, 0, d);
+      state = r.state;
+      if (r.status === 'live' && r.hits.length) { seen++; if (r.hits.length > 1) many++; }
+    }
+    assert.ok(seen > 100, `${seen} periods with a hit`);
+    assert.equal(many, 0, `${many} periods drew more than one hand`);
+  });
+}

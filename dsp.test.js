@@ -306,6 +306,18 @@ test('room: still reflectors at 0.9 m and 2.2 m are found, and nothing else', ()
   assert.deepEqual(r.out.flatMap((o) => o.hits), [], 'a still room has no moving hits');
 });
 
+test('room: directDb drops echoes too far under the direct sound, and its default drops none', () => {
+  assert.equal(ROOM.directDb, -90);
+  const still = () => rooms(run(periods(tx, STILL(300), { frames: 140 }), null));
+  assert.equal(still().length, 2);
+  ROOM.directDb = -38; // the 0.9 m echo is 35.6 dB under the direct sound, the 2.2 m one 40 dB
+  try {
+    const list = still();
+    assert.equal(list.length, 1, JSON.stringify(list));
+    assert.equal(near(list, 0.9).length, 1);
+  } finally { ROOM.directDb = -90; }
+});
+
 test('room: an echo is reported only after it has been steady for 2 s', () => {
   const r = run(periods(tx, STILL(300), { frames: 140 }), null);
   const live = r.out.findIndex((o) => o.status === 'live');
@@ -559,4 +571,19 @@ test('interChannel: unrelated noise on the two mics has no coherence; too little
   const g = rng(9), n = 1000, x = () => Float64Array.from({ length: n }, g);
   assert.ok(interChannel(x(), x(), x(), x()).coherence < 0.05);
   assert.equal(interChannel(new Float64Array(1), new Float64Array(1), new Float64Array(1), new Float64Array(1)), null);
+});
+
+test('room: a live step reports how near a steady echo cannot be told from the direct sound, and it is nearer for a wider chirp', () => {
+  const blind = (fc) => {
+    const d = dualSignal(fc, FS);
+    let state = null, b = null;
+    for (let p = 0; p < 80; p++) {
+      const r = rangeStep(state, periods(d.tx, [[0.3, 700]], { frames: 1, seed: p + 1 })[0], d.tx, FS, 0, d);
+      state = r.state;
+      if (r.status === 'live') b = r.blindM;
+      else assert.equal(r.blindM, undefined);
+    }
+    return b;
+  };
+  assert.ok(blind(19000) > blind(20000) && blind(20000) > RANGE.min, `${blind(19000)} ${blind(20000)}`);
 });
