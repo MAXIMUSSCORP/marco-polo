@@ -174,7 +174,7 @@ export function roomLine({ room, status, chirp, step, scanned = false }) {
   return wall ? `ROOM wall at ${metresText(wall.range, step)}` : 'ROOM no wall confirmed';
 }
 
-// ---- Room scan (Doppler and All). The chirp weakens the tone's echoes, so the chirps run only until a wall has been shown. ----
+// ---- Room scan (Doppler only). The chirp weakens the tone's echoes, so the chirps run only until a wall has been shown. ----
 // The self-test: 0.3 s of quiet, 1 s lead-in, 0.5 s per tone tried, 0.8 s tail. The scan lasts at least twice that, and until the
 // wall has been shown (wallEcho) for 2 s, but never past 30 s: with no wall by then it ends with nothing room-related drawn.
 export const SCAN = { capS: 30, afterWallS: 2 };

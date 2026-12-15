@@ -189,9 +189,10 @@ function startMode(s) {
   const both = name === 'doppler' || name === 'all';
   s.dual = both && CHIRPS ? dualSignal(s.pick, fs) : null;
   s.fc = s.dual?.tone ?? s.pick;
-  // The chirps weaken the tone's echoes on this laptop, so they run only for a room scan (the demo has no room to scan)
+  // The chirps weaken the tone's echoes on this laptop, so Doppler chirps only for a room scan (the demo has no room to scan).
+  // All keeps its chirps for the whole run: it accepts its weaker tone echoes.
   s.chirping = !!s.dual;
-  s.scanning = !!s.dual && !s.demo;
+  s.scanning = name === 'doppler' && !!s.dual && !s.demo;
   s.scan = { state: scanStart(), periods: 0, elapsed: 0 };
   s.scanned = null;
   s.settle = 0;
@@ -585,9 +586,9 @@ function saveTrace(s) {
       + 'range, when present, is the chirp pipeline recorded over the same seconds, as in a Range file.',
     channels, frames: t.frames, breathing: t.breaths, levels: t.levels,
     range: t.range ? rangeBody(s, t.range) : null,
-    // Doppler and All chirp only for the room scan: null with ?chirp=0 or when the tone leaves no room for chirps. endedAtTraceS is null
+    // Doppler chirps only for the room scan: null in All, with ?chirp=0 or when the tone leaves no room for chirps. endedAtTraceS is null
     // when the scan ended before the recording began, and the range block then holds nothing after the scan.
-    scan: s.dual ? {
+    scan: s.dual && s.mode === 'doppler' ? {
       durationS: s.scanned ? s.scan.elapsed : null,
       wall: s.scanned?.found ? { rangeM: s.scanned.range, excessDb: s.scanned.excessDb, measuredAtS: s.scanned.at, live: false } : null,
       endedAtTraceS: t.scanEndedAtS ?? null,
