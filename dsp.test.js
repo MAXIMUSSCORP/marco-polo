@@ -155,6 +155,12 @@ test('chirp: stays inside its band and starts and ends at zero', () => {
   assert.ok(p(15000) < p(19250) * 1e-4);
 });
 
+test('chirp: fades are long enough not to tick', () => {
+  const n = 0.01 * FS; // the 10 ms sweep; half a millisecond in it must still be nearly silent
+  const edges = [...tx.slice(0, 24), ...tx.slice(n - 24, n)];
+  assert.ok(edges.every((v) => Math.abs(v) < 0.12), `edge ${Math.max(...edges.map(Math.abs))}`);
+});
+
 test('matched filter peaks at the delay', () => {
   const m = matchedFilter(periods(tx, [[1, 700]], { frames: 1, noise: 0 })[0], tx);
   const mags = Array.from(m.re, (v, i) => Math.hypot(v, m.im[i]));
@@ -192,6 +198,39 @@ test('range: a jump in latency recalibrates and draws nothing meanwhile', () => 
   assert.equal(b.out.at(-1).status, 'live');
 });
 
+// The speaker and mic clocks differ, so every path arrives a little later each period.
+function creeping(paths, ppm, frames, seed = 8) {
+  const g = rng(seed);
+  return Array.from({ length: frames }, (_, f) => {
+    const late = f * ppm * 1e-6 * tx.length;
+    const [x] = periods(tx, paths.map(([a, d]) => [a, d + late]), { frames: 1, noise: 0 });
+    return x.map((v) => v + 0.001 * g());
+  });
+}
+
+for (const ppm of [0.5, 5]) {
+  test(`range: still room, clocks ${ppm} ppm apart for 30 s: no echoes, stays locked`, () => {
+    const r = run(creeping(room(500), ppm, 700), null);
+    assert.deepEqual(r.out.flatMap((o) => o.hits.map((h) => h.range.toFixed(2))), []);
+    assert.ok(r.out.slice(40).every((o) => o.status === 'live'));
+  });
+
+  test(`range: moving target found with clocks ${ppm} ppm apart`, () => {
+    const g = rng(12);
+    const cal = run(creeping(room(500), ppm, 230), null);
+    for (let f = 230; f < 330; f++) {
+      const metres = 0.6 + 0.2 * Math.sin((f - 230) / 15), late = f * ppm * 1e-6 * tx.length;
+      const paths = [...room(500), [0.004, 500 + lag(metres)]].map(([a, d]) => [a, d + late]);
+      const seg = periods(tx, paths, { frames: 1, noise: 0 })[0].map((v) => v + 0.001 * g());
+      const r = rangeStep(cal.state, seg, tx, FS);
+      cal.state = r.state;
+      assert.equal(r.status, 'live');
+      assert.ok(r.hits.length, `target detected at frame ${f}`);
+      assert.ok(Math.abs(strongest(r.hits).range - metres) < 0.06, `got ${strongest(r.hits).range}, want ${metres}`);
+    }
+  });
+}
+
 const FREQS = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 
 // 1 s quiet, then each tone for 0.4 s with a 0.1 s gap, all late by an unknown latency.
@@ -205,13 +244,22 @@ function sweep(gains, latency, seed = 11) {
   return x;
 }
 
-test('self-test picks the strongest carrier whatever the latency', () => {
-  const gains = [0.1, 0.12, 0.15, 0.3, 0.12, 0.08, 0.02, 0.01, 0.005];
+test('self-test picks the highest carrier within 10 dB of the best, whatever the latency', () => {
+  const gains = [0.1, 0.12, 0.15, 0.3, 0.14, 0.04, 0.02, 0.01, 0.005];
   for (const latency of [0.01, 0.35]) {
     const r = pickCarrier(sweep(gains, latency), FS, FREQS, FS);
-    assert.equal(r.freq, 19000);
+    assert.equal(r.freq, 19500);
     assert.ok(r.ok && r.snrDb > 60, `snr ${r.snrDb}`);
   }
+});
+
+test('self-test never picks a carrier under the needed level, however close to the best', () => {
+  // best sits just over 40 dB; the higher tone is within 10 dB of it but under 40
+  const gains = [0, 0, 0, 0.0018, 0.001, 0, 0, 0, 0];
+  const r = pickCarrier(sweep(gains, 0.1), FS, FREQS, FS);
+  const at = (f) => r.all.find((a) => a.freq === f).snrDb;
+  assert.ok(at(19000) >= 40 && at(19500) < 40 && at(19500) > at(19000) - 10, `${at(19000)} ${at(19500)}`);
+  assert.equal(r.freq, 19000);
 });
 
 test('self-test refuses when the tone is not heard, or the mic gives zeros', () => {

@@ -198,7 +198,7 @@ export function breathing(re, im, rate) {
 }
 
 export function makeChirp(fs, { period = RANGE_PERIOD, duration = 0.01, f0 = 18000, f1 = 20500 } = {}) {
-  const out = new Float32Array(period), n = Math.round(duration * fs), edge = n / 8;
+  const out = new Float32Array(period), n = Math.round(duration * fs), edge = n / 4; // shorter fades tick audibly
   for (let i = 0; i < n; i++) {
     const t = i / fs;
     const d = Math.min(i, n - 1 - i);
@@ -209,7 +209,8 @@ export function makeChirp(fs, { period = RANGE_PERIOD, duration = 0.01, f0 = 180
 }
 
 // Circular, complex (analytic) correlation of one period with the transmitted loop.
-export function matchedFilter(x, tx) {
+// `late` (samples, may be fractional) is taken back out of the result.
+export function matchedFilter(x, tx, late = 0) {
   const n = tx.length;
   const re = Float64Array.from(x), im = new Float64Array(n);
   const tr = Float64Array.from(tx), ti = new Float64Array(n);
@@ -218,8 +219,9 @@ export function matchedFilter(x, tx) {
   for (let k = 0; k < n; k++) {
     const gain = k === 0 || k === n / 2 ? 1 : k < n / 2 ? 2 : 0;
     const r = re[k] * tr[k] + im[k] * ti[k], i = im[k] * tr[k] - re[k] * ti[k];
-    re[k] = gain * r;
-    im[k] = gain * i;
+    const c = Math.cos(TAU * k * late / n), sn = Math.sin(TAU * k * late / n);
+    re[k] = gain * (r * c - i * sn);
+    im[k] = gain * (r * sn + i * c);
   }
   fft(re, im, true);
   return { re, im };
@@ -230,18 +232,19 @@ export const RANGE = {
   lockRatio: 10,        // direct peak over the median of the profile; noise alone reaches about 3
   calibFrames: 30,
   alpha: 0.02,          // background EMA; a held-still hand fades with a time constant of about 2 s
+  carrier: 19250,       // middle of the chirp; its phase at the direct peak shows the clocks sliding apart
   marginTimes: 5,       // amplitude over the median residual
   calibTimes: 2,        // amplitude over the still-room maximum at the same lag
 };
 
-const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0 });
+const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0, late: 0 });
 
 // One chirp period of mic samples in, detections out. The direct speaker-to-mic peak is the time zero,
 // so no output or input latency is ever assumed. `directPathM` is the speaker-to-mic distance.
 export function rangeStep(state, segment, tx, fs, directPathM = 0) {
   state = state ?? unlocked();
   const n = tx.length;
-  const mf = matchedFilter(segment, tx);
+  const mf = matchedFilter(segment, tx, state.late);
   const mag = Float64Array.from(mf.re, (v, i) => Math.hypot(v, mf.im[i]));
   let peak = 0;
   for (let i = 1; i < n; i++) if (mag[i] > mag[peak]) peak = i;
@@ -260,18 +263,27 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0) {
     const stable = apart(peak, state.candidate) <= 1 ? state.stable + 1 : 1;
     if (stable < 5) return none({ ...state, candidate: peak, stable }, 'locking');
     return none({
-      lag0: peak, off: 0, n: 0,
+      lag0: peak, off: 0, n: 0, late: 0,
       bgRe: rotate(mf.re, peak), bgIm: rotate(mf.im, peak), calib: new Float64Array(n),
     }, 'calibrating');
   }
 
   // lag0 stays fixed while locked: moving it by one sample would turn the carrier phase and fake an echo.
   const cr = rotate(mf.re, state.lag0), ci = rotate(mf.im, state.lag0);
+  // Speaker and mic run on clocks a few ppm apart, so the whole period creeps. The direct sound's phase
+  // gives the creep far below one sample; take it out of this period and remember it for the next.
+  const dphi = Math.atan2(ci[0] * state.bgRe[0] - cr[0] * state.bgIm[0], cr[0] * state.bgRe[0] + ci[0] * state.bgIm[0]);
+  const step = -dphi * fs / (TAU * RANGE.carrier);
+  for (let i = 0; i < n; i++) {
+    const a = TAU * RANGE.carrier * step / fs, c = Math.cos(a), sn = Math.sin(a), r = cr[i];
+    cr[i] = r * c - ci[i] * sn;
+    ci[i] = r * sn + ci[i] * c;
+  }
   const res = Float64Array.from(cr, (v, i) => Math.hypot(v - state.bgRe[i], ci[i] - state.bgIm[i]));
   const calibrating = state.n < RANGE.calibFrames;
   const alpha = calibrating ? 0.2 : RANGE.alpha;
   const next = {
-    ...state, off: 0, n: state.n + 1,
+    ...state, off: 0, n: state.n + 1, late: state.late + step,
     bgRe: state.bgRe.map((v, i) => v + alpha * (cr[i] - v)),
     bgIm: state.bgIm.map((v, i) => v + alpha * (ci[i] - v)),
     calib: calibrating && state.n >= 10 ? state.calib.map((v, i) => Math.max(v, res[i])) : state.calib,
@@ -329,5 +341,8 @@ export function pickCarrier(rec, fs, freqs, quiet) {
     return { freq, snrDb: db((top + 1e-30) / (noise + 1e-30)) };
   });
   const best = all.reduce((a, b) => (b.snrDb > a.snrDb ? b : a));
-  return { freq: best.freq, snrDb: best.snrDb, ok: best.snrDb >= MIN_SNR_DB, all };
+  // higher is harder to hear: take the highest tone that is nearly as strong as the best and still passes
+  const pick = all.filter((a) => a.snrDb >= Math.max(MIN_SNR_DB, best.snrDb - 10))
+    .reduce((a, b) => (b.freq > a.freq ? b : a), best);
+  return { freq: pick.freq, snrDb: pick.snrDb, ok: pick.snrDb >= MIN_SNR_DB, all };
 }

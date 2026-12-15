@@ -70,7 +70,12 @@ async function start() {
     if (session !== s) return stream.getTracks().forEach((t) => t.stop());
     s.stream = stream;
     const fs = s.ctx.sampleRate;
-    if (fs < 44100) return stop(`The audio system runs at ${fs} Hz, too low for these tones. Set the device to 48000 Hz.`);
+    // the context is always 48000; a slow mic (a Bluetooth headset, say) is only visible on its track
+    const micRate = stream.getAudioTracks()[0].getSettings().sampleRate;
+    if (micRate < 44100) {
+      return stop(`The mic records at ${micRate} Hz, so it cannot hear tones above ${micRate / 2} Hz. `
+        + 'Pick another mic or set this one to 48000 Hz, then press Start again.');
+    }
     await s.ctx.audioWorklet.addModule('worklet.js');
     await s.ctx.resume();
     if (session !== s) return;
