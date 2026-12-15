@@ -13,6 +13,8 @@ import {
 const LEVEL = 0.2;
 // With the tone, the chirp is quieter: tone-minus-chirp products land in the audible range, so the less of it the better. Raise it if the echoes get too weak.
 const CHIRP_GAIN = 0.12;
+// Range plays the chirp alone, so nothing sums with it and 0.32 peak cannot clip. Louder raises the weak echoes, but the chirp may tick audibly; lower it if it does.
+const RANGE_GAIN = 0.32;
 const SWEEP = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 // Limit: speaker-to-mic distance not measured, so ranges read short by up to half of it; set after the tape check.
 const DIRECT_PATH_M = 0;
@@ -240,7 +242,7 @@ function startMode(s) {
     nodes.push(new AudioBufferSourceNode(s.ctx, { buffer, loop: true }));
   }
   if (s.tone) nodes.push(new OscillatorNode(s.ctx, { frequency: s.fc }));
-  s.sounds = nodes.map((node) => ({ node, gain: play(s, node, s.ctx.currentTime, 0, s.dual && node instanceof AudioBufferSourceNode ? CHIRP_GAIN : LEVEL) }));
+  s.sounds = nodes.map((node) => ({ node, gain: play(s, node, s.ctx.currentTime, 0, node instanceof AudioBufferSourceNode ? (s.dual ? CHIRP_GAIN : RANGE_GAIN) : LEVEL) }));
 }
 
 function diagnose(s, channels) {
