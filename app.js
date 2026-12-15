@@ -359,13 +359,13 @@ function spawn(dot) {
   if (dots.length >= POOL) return;
   dots.push({
     born: performance.now(),
-    size: 0.5 + 0.9 * Math.random() ** 2,
-    color: '#fff', velocity: 0, fadeIn: 180, hold: 400 + 800 * Math.random(), fadeOut: 900,
+    size: 1.4 + 0.9 * Math.random() ** 2,
+    velocity: 0, fadeIn: 180, hold: 400 + 800 * Math.random(), fadeOut: 900,
     ...twinkle(), ...dot,
   });
 }
 
-const strength = (excessDb) => clamp(0.25 + excessDb / 30, 0.25, 1);
+const strength = (excessDb) => clamp(0.25 + excessDb / 30, 0.35, 1);
 
 // The distance is measured; the sideways angle is decoration, kept centred so it never suggests a bearing.
 function spawnRange(hits) {
@@ -390,9 +390,9 @@ function spawnDoppler(hits) {
       spawn({
         r: 0.2 + 1.2 * Math.random(),
         angle: degrees(18) * gauss(),
-        alpha: strength(h.excessDb),
+        alpha: Math.max(0.5, strength(h.excessDb)),
         velocity: h.velocity,
-        color: h.velocity > 0 ? '#bcd8ff' : '#ffd2b0',
+        size: 2.5,
         fadeIn: 120, hold: 300, fadeOut: 300,
       });
     }
@@ -404,8 +404,8 @@ const STRAND = Array.from({ length: 600 }, () => [0, 1, 2, 3].map((j) => ({ dy: 
 
 const g = $('cloud').getContext('2d');
 
-function paint(x, y, size, alpha, color = '#fff') {
-  g.fillStyle = color;
+function paint(x, y, size, alpha) {
+  g.fillStyle = '#fff';
   g.globalAlpha = Math.min(1, alpha);
   g.beginPath();
   g.arc(x, y, size, 0, TAU);
@@ -415,13 +415,14 @@ function paint(x, y, size, alpha, color = '#fff') {
 const shimmer = (d, now) => (calm.matches ? 1 : 1 + 0.4 * Math.sin(TAU * now / 1000 / d.period + d.phase));
 
 function drawStage(name, o, scale, width) {
-  g.lineWidth = 1;
+  g.lineWidth = 1.5;
   g.strokeStyle = g.fillStyle = '#fff';
-  g.globalAlpha = name === 'doppler' ? 0.05 : 0.09;
+  g.globalAlpha = 0.25;
   // on a narrow screen the outer arcs end inside the margin instead of running off it
   const arcs = [0.5, 1, 1.5].map((metres) => {
-    const r = metres * scale, dx = Math.min(r, width / 2 - 24);
-    return { metres, r, dx, half: Math.asin(r ? dx / r : 0) };
+    const r = metres * scale;
+    const half = Math.min(Math.asin(r ? Math.min(1, (width / 2 - 24) / r) : 0), fanHalf(width));
+    return { metres, r, half, dx: r * Math.sin(half) };
   });
   for (const { r, half } of arcs) {
     g.beginPath();
@@ -429,8 +430,8 @@ function drawStage(name, o, scale, width) {
     g.stroke();
   }
   g.globalAlpha = 1;
-  g.font = '12px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace';
-  g.fillStyle = '#9a9a9a';
+  g.font = '13px ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace';
+  g.fillStyle = '#a6a6a6';
   if (name === 'range' && view === 'running') {
     g.textAlign = 'right';
     for (const { metres, r, dx } of arcs) {
@@ -445,8 +446,10 @@ function drawStage(name, o, scale, width) {
 }
 
 const REACH = 1.45; // metres
+// a narrow screen gets a 110 degree fan
+const fanHalf = (width) => degrees(width < 480 ? 55 : 90);
 
-function drawDots(now, o, scale) {
+function drawDots(now, o, scale, width) {
   const still = calm.matches;
   dots = dots.filter((d) => now - d.born < (still ? 150 + d.hold + 150 : d.fadeIn + d.hold + d.fadeOut));
   for (const d of dots) {
@@ -458,13 +461,17 @@ function drawDots(now, o, scale) {
     // receding dots stop short of the readout
     const r = d.velocity ? Math.min(travelled, REACH) : travelled;
     if (r < 0 || alpha <= 0) continue;
-    const sin = Math.sin(d.angle), cos = Math.cos(d.angle);
+    // inside the fan and the screen edges; only the decorative angle gives way, never the distance
+    const limit = Math.min(fanHalf(width), Math.asin(Math.min(1, (width / 2 - 8) / (scale * r))));
+    const angle = clamp(d.angle, -limit, limit);
+    const sin = Math.sin(angle), cos = Math.cos(angle);
     const x = o.x + scale * r * sin, y = o.y - scale * r * cos;
-    paint(x, y, d.size, alpha, d.color);
+    paint(x, y, d.size, alpha);
     if (d.velocity && !still) {
       const back = scale * (Math.min(r + d.velocity * 0.09, REACH) - r);
       g.globalAlpha = Math.min(1, alpha) * 0.25;
-      g.strokeStyle = d.color;
+      g.strokeStyle = '#fff';
+      g.lineWidth = 1.5;
       g.beginPath();
       g.moveTo(x, y);
       g.lineTo(x + back * sin, y - back * cos);
@@ -481,7 +488,7 @@ function drawStrand(now, width, top, height) {
     const fresh = clamp((i - 0.9 * n) / (0.1 * n), 0, 1);
     STRAND[i].forEach((d, j) => {
       const alpha = j ? 0.55 : 0.9 + 0.1 * fresh;
-      paint(x, y + d.dy, j ? 0.8 : 1.4, alpha * shimmer(d, now));
+      paint(x, y + d.dy, 1.4, alpha * shimmer(d, now));
     });
   });
 }
@@ -536,7 +543,7 @@ function draw(now) {
   const name = mode();
   if (name !== 'breathing') drawStage(name, o, scale, width);
   if (view !== 'running') return;
-  drawDots(now, o, scale);
+  drawDots(now, o, scale, width);
   drawStrand(now, width, top, height - top - bottom);
   updateReadout(session, now);
   setText('note', note(name));
