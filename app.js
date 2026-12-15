@@ -275,8 +275,10 @@ function onTone(s, x) {
 }
 
 function onFrame(s, frame, rate) {
-  if (frame.carrierDb < DOPPLER.minCarrierDb) {
-    fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
+  s.deaf = frame.carrierDb < DOPPLER.minCarrierDb ? s.deaf + 1 : 0;
+  if (s.deaf) {
+    // a frame is 32 ms, so 60 frames is about 2 s of silence on the tone
+    if (s.deaf > 60) fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
     return;
   }
   if (s.mode === 'doppler') {
