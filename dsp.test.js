@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   C, RANGE_PERIOD, fft, demodulate, unwrap, dopplerFrame, breathing, interChannel,
-  makeChirp, matchedFilter, rangeStep, pickCarrier,
+  makeChirp, matchedFilter, rangeStep, pickCarrier, dualSignal, ROOM, RANGE, DUAL as DUAL_LIMITS,
 } from './dsp.js';
 
 const FS = 48000, FC = 19000, TAU = 2 * Math.PI;
@@ -287,6 +287,196 @@ for (const ppm of [0.5, 5]) {
     }
   });
 }
+
+
+// ---- Room profile: steady echoes from the learned background ----
+
+const rooms = (r) => r.out.at(-1).room;
+const near = (list, metres, tol = 0.04) => list.filter((e) => Math.abs(e.range - metres) < tol);
+const STILL = (latency) => [[0.3, latency], [0.005, latency + lag(0.9)], [0.003, latency + lag(2.2)]];
+
+test('room: still reflectors at 0.9 m and 2.2 m are found, and nothing else', () => {
+  const r = run(periods(tx, STILL(300), { frames: 140 }), null);
+  const list = rooms(r);
+  assert.equal(list.length, 2, JSON.stringify(list));
+  assert.equal(near(list, 0.9).length, 1);
+  assert.equal(near(list, 2.2).length, 1);
+  assert.ok(list.every((e) => e.excessDb >= ROOM.minDb));
+  assert.ok(list[0].excessDb >= list[1].excessDb, 'strongest first');
+  assert.deepEqual(r.out.flatMap((o) => o.hits), [], 'a still room has no moving hits');
+});
+
+test('room: an echo is reported only after it has been steady for 2 s', () => {
+  const r = run(periods(tx, STILL(300), { frames: 140 }), null);
+  const live = r.out.findIndex((o) => o.status === 'live');
+  const first = r.out.findIndex((o) => o.room.length);
+  const seconds = (first - live) * RANGE_PERIOD / FS;
+  assert.ok(seconds >= 1.9 && seconds < 2.3, `first reported ${seconds} s after going live`);
+});
+
+test('room: noise and the direct sound alone give no room echo', () => {
+  for (const seed of [9, 10, 11, 12]) {
+    const r = run(periods(tx, [[0.3, 300]], { frames: 300, seed }), null);
+    assert.ok(r.out.every((o) => o.room.length === 0), `seed ${seed}`);
+  }
+  const none = run(periods(tx, [], { frames: 100 }), null);
+  assert.ok(none.out.every((o) => o.room.length === 0));
+});
+
+test('room: echoes that change from period to period are not steady', () => {
+  const g = rng(31);
+  const frames = Array.from({ length: 200 }, (_, f) => periods(tx, [[0.3, 300], [0.005, 300 + lag(0.5 + 2 * Math.abs(g()))]], { frames: 1, seed: 100 + f })[0]);
+  assert.ok(run(frames, null).out.every((o) => o.room.length === 0));
+});
+
+test('room: a moving hand is a hit and never a room echo, even a slow one', () => {
+  for (const [swing, hz] of [[0.2, 0.4], [0.03, 0.2]]) {
+    const cal = run(periods(tx, [[0.3, 300], [0.005, 300 + lag(2.0)]], { frames: 120 }), null);
+    assert.equal(near(rooms(cal), 2.0).length, 1);
+    const g = rng(14), seen = [];
+    let state = cal.state;
+    for (let f = 0; f < 300; f++) {
+      const hand = 0.7 + swing * Math.sin(TAU * hz * f * RANGE_PERIOD / FS);
+      const seg = periods(tx, [[0.3, 300], [0.005, 300 + lag(2.0)], [0.004, 300 + lag(hand)]], { frames: 1, noise: 0 })[0].map((v) => v + 0.001 * g());
+      const r = rangeStep(state, seg, tx, FS);
+      state = r.state;
+      seen.push(...r.room.filter((e) => e.range < 1.5));
+    }
+    assert.deepEqual(seen, [], `hand swinging ${swing} m reported as room`);
+  }
+});
+
+for (const ppm of [0.5, 5]) {
+  test(`room: still room with clocks ${ppm} ppm apart keeps its echoes at the right range`, () => {
+    const r = run(creeping(STILL(300), ppm, 500), null);
+    const list = rooms(r);
+    assert.equal(list.length, 2, JSON.stringify(list));
+    assert.equal(near(list, 0.9).length + near(list, 2.2).length, 2);
+    assert.deepEqual(r.out.flatMap((o) => o.hits), []);
+  });
+}
+
+test('range: gate reaches 3 m for a moving hand and stops there', () => {
+  assert.equal(RANGE.max, 3);
+  for (const [metres, found] of [[2.6, true], [3.4, false]]) {
+    const cal = run(periods(tx, room(500), { frames: 40 }), null);
+    const seen = run(periods(tx, [...room(500), [0.004, 500 + lag(metres)]], { frames: 5, seed: 4 }), cal.state);
+    const hit = seen.out.every((r) => r.hits.length && Math.abs(strongest(r.hits).range - metres) < 0.05);
+    assert.equal(hit, found, `${metres} m`);
+  }
+});
+
+// ---- Tone and range chirps together ----
+
+const DUAL = dualSignal(19950, FS), DUAL_DOPPLER_MAX = DUAL_LIMITS.dopplerMaxHz;
+
+// The mic as it hears the tone and the chirps at once. hand(t): metres, or null for nobody there.
+function dualMic({ seconds, hand = () => null, tone = true, chirp = true, seed = 21, noise = NOISE }) {
+  const N = RANGE_PERIOD, frames = Math.floor(seconds * FS / N), g = rng(seed), x = new Float32Array(frames * N);
+  for (let f = 0; f < frames && chirp; f++) {
+    const h = hand((f + 0.5) * N / FS);
+    x.set(periods(DUAL.tx, [[0.3, 700], [0.005, 700 + lag(1.8)], ...(h ? [[0.004, 700 + lag(h)]] : [])], { frames: 1, noise: 0 })[0], f * N);
+  }
+  for (let n = 0; n < x.length; n++) {
+    const t = n / FS, w = TAU * DUAL.tone * t, h = hand(t);
+    if (tone) x[n] += LEAK * Math.cos(w + 0.7) + 0.02 * Math.cos(w + 2.1) + (h ? ECHO * Math.cos(w - TAU * DUAL.tone * 2 * h / C) : 0);
+    x[n] += noise * g();
+  }
+  return x;
+}
+
+const swing = (t) => (t < 4 ? null : 0.8 + 0.2 * Math.sin(TAU * 0.4 * (t - 4)));
+const speed = (t) => -0.2 * TAU * 0.4 * Math.cos(TAU * 0.4 * (t - 4)); // toward the laptop is positive, as dopplerFrame says
+
+function bothPipelines(x, notch = DUAL) {
+  const bb = demodulate(x, FS, DUAL.tone, 0, true), frames = [];
+  for (let i = 0; i + 256 <= bb.re.length; i += 64) {
+    frames.push({ t: (i + 128) / bb.rate, ...dopplerFrame(bb.re.subarray(i, i + 256), bb.im.subarray(i, i + 256), bb.rate, DUAL.tone, null, DUAL_DOPPLER_MAX) });
+  }
+  const periodsOut = [];
+  let state = null;
+  for (let f = 0; f * RANGE_PERIOD + RANGE_PERIOD <= x.length; f++) {
+    const r = rangeStep(state, x.subarray(f * RANGE_PERIOD, (f + 1) * RANGE_PERIOD), DUAL.tx, FS, 0, notch);
+    state = r.state;
+    periodsOut.push({ t: (f + 0.5) * RANGE_PERIOD / FS, ...r });
+  }
+  return { frames, periods: periodsOut };
+}
+
+test('dual: chirp sits under the tone with a 500 Hz gap, and the tone fits the chirp period', () => {
+  assert.ok(DUAL.f1 <= DUAL.tone - 500);
+  assert.ok(DUAL.tone <= 20000 + 12);
+  assert.equal((DUAL.tone * RANGE_PERIOD / FS) % 1, 0, 'whole cycles per period');
+  assert.equal(dualSignal(18500, FS), null, 'a tone this low leaves no band');
+  const re = Float64Array.from(DUAL.tx), im = new Float64Array(DUAL.tx.length);
+  fft(re, im);
+  const p = (f) => { const k = Math.round(f * DUAL.tx.length / FS); return re[k] ** 2 + im[k] ** 2; };
+  assert.ok(p(DUAL.tone) < p(18600) * 1e-5, 'no chirp energy at the tone');
+  assert.ok(p(DUAL.tone - 500) < p(18600) * 1e-2);
+});
+
+test('dual: resolution of the chirp band (reported)', () => {
+  const m = matchedFilter(DUAL.tx, DUAL.tx), mag = Array.from(m.re, (v, i) => Math.hypot(v, m.im[i]));
+  let w = 0;
+  while (mag[w + 1] > mag[0] / Math.SQRT2) w++;
+  const full = w * C / FS, ideal = C / (2 * DUAL.bandwidth);
+  console.log(`dual band ${DUAL.f0}-${DUAL.f1} Hz = ${DUAL.bandwidth} Hz, tone ${DUAL.tone} Hz; range resolution c/2B = ${(100 * ideal).toFixed(1)} cm, matched filter -3 dB width = ${(100 * full).toFixed(1)} cm`);
+  assert.ok(DUAL.bandwidth >= 1500 && ideal < 0.12 && full < 0.15);
+});
+
+test('dual: hand echo gives the right Doppler sign and speed and the right range; room reflector found', () => {
+  const { frames, periods: ps } = bothPipelines(dualMic({ seconds: 14, hand: swing }));
+  let checked = 0;
+  for (const f of frames) {
+    if (f.t < 5 || !f.hits.length) continue;
+    const want = speed(f.t);
+    if (Math.abs(want) < 0.3) continue;
+    const got = strongest(f.hits).velocity;
+    checked++;
+    assert.ok(Math.sign(got) === Math.sign(want) && Math.abs(got - want) < 0.15, `t=${f.t.toFixed(2)} got ${got.toFixed(2)} want ${want.toFixed(2)}`);
+  }
+  assert.ok(checked > 30, `${checked} frames checked`);
+  const moving = ps.filter((p) => p.t > 5);
+  const right = moving.filter((p) => p.hits.length && Math.abs(strongest(p.hits).range - swing(p.t)) < 0.06);
+  assert.ok(right.length >= 0.9 * moving.length, `${right.length} of ${moving.length} periods have the hand at the right range`);
+  const list = ps.at(-1).room;
+  assert.equal(list.length, 1, JSON.stringify(list));
+  assert.ok(Math.abs(list[0].range - 1.8) < 0.04);
+});
+
+test('dual: nobody there gives no Doppler hit, no moving range hit, and only the real reflector as room echo', () => {
+  const { frames, periods: ps } = bothPipelines(dualMic({ seconds: 14 }));
+  assert.deepEqual(frames.flatMap((f) => f.hits), []);
+  assert.deepEqual(ps.flatMap((p) => p.hits), []);
+  assert.ok(ps.slice(-100).every((p) => p.room.length === 1 && Math.abs(p.room[0].range - 1.8) < 0.04));
+});
+
+test('dual: a quiet room with a strong tone gives no room echo but the real one', () => {
+  const x = dualMic({ seconds: 25, noise: 0.0002 });
+  const { periods: ps } = bothPipelines(x);
+  const seen = new Set(ps.flatMap((p) => p.room.map((e) => e.range.toFixed(1))));
+  assert.deepEqual([...seen], ['1.8']);
+  // without blanking the tone's bin its leak through the chirp's skirt shows up as steady echoes
+  const leaky = new Set(bothPipelines(x, { carrier: DUAL.carrier }).periods.flatMap((p) => p.room.map((e) => e.range.toFixed(1))));
+  assert.ok(leaky.size > 1, 'the check can fail');
+});
+
+test('dual: neither signal disturbs the other', () => {
+  const hand = { seconds: 14, hand: swing };
+  const both = bothPipelines(dualMic(hand)), toneOnly = bothPipelines(dualMic({ ...hand, chirp: false })), chirpOnly = bothPipelines(dualMic({ ...hand, tone: false }));
+  // Doppler: the noise floor of the band the hits are judged in, and the carrier, with the chirps added
+  const floor = (fs) => fs.filter((f) => f.t < 4).map((f) => f.carrierDb);
+  const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+  assert.ok(Math.abs(mean(floor(both.frames)) - mean(floor(toneOnly.frames))) < 0.5, 'carrier level unchanged by the chirps');
+  const power = (fs) => mean(fs.filter((f) => f.t < 4).map((f) => mean(Array.from(f.power).filter((_, i) => { const k = i < 128 ? i : i - 256; return Math.abs(k) > 3 && Math.abs(k) < 90; }))));
+  assert.ok(10 * Math.log10(power(both.frames) / power(toneOnly.frames)) < 1, 'chirps raise the Doppler band floor by under 1 dB');
+  // range: the profile with the tone added against without it
+  const prof = (o) => o.periods.slice(60, 100).map((p) => p.profile.re.slice(0, 900));
+  const a = prof(both), b = prof(chirpOnly);
+  let diff = 0, ref = 0;
+  a.forEach((row, i) => row.forEach((v, j) => { diff += (v - b[i][j]) ** 2; ref += v * v; }));
+  assert.ok(10 * Math.log10(diff / ref) < -30, `tone changes the range profile by ${(10 * Math.log10(diff / ref)).toFixed(1)} dB`);
+});
 
 const FREQS = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 

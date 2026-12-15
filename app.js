@@ -1,6 +1,6 @@
 import {
-  C, RANGE, RANGE_PERIOD, DOPPLER, BREATH, MIN_SNR_DB, demodulate, dopplerFrame, breathing,
-  makeChirp, rangeStep, tonePower, pickCarrier, interChannel,
+  C, RANGE, ROOM, RANGE_PERIOD, DOPPLER, DUAL, BREATH, MIN_SNR_DB, demodulate, dopplerFrame, breathing,
+  makeChirp, dualSignal, rangeStep, tonePower, pickCarrier, interChannel,
 } from './dsp.js';
 import { simulate } from './demo.js';
 
@@ -8,6 +8,7 @@ const LEVEL = 0.2;
 const SWEEP = [17500, 18000, 18500, 19000, 19500, 20000, 20500, 21000, 21500];
 // Limit: speaker-to-mic distance not measured, so ranges read short by up to half of it; set after the tape check.
 const DIRECT_PATH_M = 0;
+const STAGE_M = 1.5; // what the screen draws until the redesign
 
 // The simulated signal runs only when the address asks for it, never as a stand-in for a mic that failed.
 const PARAMS = new URLSearchParams(location.search);
@@ -23,7 +24,15 @@ const IDLE_TEXT = DEMO
 const $ = (id) => document.getElementById(id);
 const setText = (id, text) => { if ($(id).textContent !== text) $(id).textContent = text; };
 const say = (text) => setText('status', text);
-const mode = () => document.querySelector('input[name=mode]:checked').value;
+// ?mode=doppler+room or ?mode=all starts in a mode that has no button yet; touching the buttons ends that.
+const askedMode = (PARAMS.get('mode') ?? '').replace(' ', '+'); // a + in an address reads as a space
+let urlMode = ['doppler+room', 'all'].includes(askedMode) ? askedMode : null;
+const mode = () => urlMode ?? document.querySelector('input[name=mode]:checked').value;
+// until the screen has a face for the two-signal modes they are drawn as Doppler
+const looks = (name) => (name === 'doppler+room' || name === 'all' ? 'doppler' : name);
+// Seconds of silence, shown as a big number, between pressing Record and the recording. ?delay=0 to 60 changes it.
+const delayParam = PARAMS.get('delay');
+const DELAY = delayParam === null || delayParam === '' || !Number.isFinite(Number(delayParam)) ? 5 : Math.min(60, Math.max(0, Math.round(Number(delayParam))));
 
 let session = null;
 let view = 'idle'; // idle, testing, running, failed
@@ -82,13 +91,14 @@ function play(s, node, at, seconds) {
 }
 
 function silence(s) {
-  if (!s.sound) return;
-  const { node, gain } = s.sound, now = s.ctx.currentTime;
-  gain.gain.cancelScheduledValues(now);
-  gain.gain.setValueAtTime(gain.gain.value, now);
-  gain.gain.linearRampToValueAtTime(0, now + 0.05);
-  node.stop(now + 0.06);
-  s.sound = null;
+  const now = s.ctx?.currentTime;
+  for (const { node, gain } of s.sounds ?? []) {
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setValueAtTime(gain.gain.value, now);
+    gain.gain.linearRampToValueAtTime(0, now + 0.05);
+    node.stop(now + 0.06);
+  }
+  s.sounds = null;
 }
 
 function record(s, length) {
@@ -155,7 +165,7 @@ async function start() {
       return fail(`The mic can't hear the tone (${snr} dB over the noise, ${MIN_SNR_DB} needed). `
         + `Turn off audio enhancements and raise the volume, then press Start again.${s.warning}`);
     }
-    s.fc = result.freq;
+    s.fc = s.pick = result.freq;
     s.passed = `Self-test passed: ${(s.fc / 1000).toFixed(1)} kHz, ${snr} dB over the noise, ${fs} Hz audio.${s.warning}`;
     show('running');
     startMode(s);
@@ -168,9 +178,20 @@ function startMode(s) {
   silence(s);
   clearScene();
   clearInterval(s.timer);
-  const fs = s.fs, name = mode();
+  const fs = s.fs;
+  s.pick ??= s.fc;
+  let name = mode();
+  // the simulated signal has no two-signal version
+  if (s.demo && (name === 'doppler+room' || name === 'all')) name = 'doppler';
   s.mode = name;
   s.trace = null; // a trace belongs to one mode and one carrier
+  // the tone and the chirps together: the tone moves to a whole number of cycles per chirp period, the chirps sit below it
+  s.dual = name === 'doppler+room' || name === 'all' ? dualSignal(s.pick, fs) : null;
+  s.fc = s.dual?.tone ?? s.pick;
+  s.tone = name !== 'range';
+  s.breath = name === 'breathing' || name === 'all';
+  s.doppler = s.tone && name !== 'breathing';
+  s.room = []; s.rdeaf = 0;
   s.rangeStatus = null;
   s.deaf = 0;
   // ignore the first second: the new sound has not reached the mic yet
@@ -183,8 +204,9 @@ function startMode(s) {
   s.segment = new Float32Array(RANGE_PERIOD);
   s.fill = 0;
   s.range = null;
-  if (name === 'range') s.tx = makeChirp(fs);
-  say(`${s.passed} Keep still for a moment.`);
+  s.tx = name === 'range' ? makeChirp(fs) : s.dual?.tx ?? null;
+  const noRoom = (name === 'all' || name === 'doppler+room') && !s.dual;
+  say(`${s.passed} Keep still for a moment.${noRoom ? ' The tone is too low to leave room for chirps, so there is no room profile.' : ''}`);
 
   if (s.demo) {
     const next = simulate(name, fs, s.fc), t0 = performance.now();
@@ -201,15 +223,14 @@ function startMode(s) {
     return;
   }
 
-  let node;
-  if (name === 'range') {
+  const nodes = [];
+  if (s.tx) {
     const buffer = s.ctx.createBuffer(1, s.tx.length, fs);
     buffer.copyToChannel(s.tx, 0);
-    node = new AudioBufferSourceNode(s.ctx, { buffer, loop: true });
-  } else {
-    node = new OscillatorNode(s.ctx, { frequency: s.fc });
+    nodes.push(new AudioBufferSourceNode(s.ctx, { buffer, loop: true }));
   }
-  s.sound = { node, gain: play(s, node, s.ctx.currentTime) };
+  if (s.tone) nodes.push(new OscillatorNode(s.ctx, { frequency: s.fc }));
+  s.sounds = nodes.map((node) => ({ node, gain: play(s, node, s.ctx.currentTime) }));
 }
 
 function diagnose(s, channels) {
@@ -243,8 +264,8 @@ function onChunk(s, channels) {
   if (!s.mode) return;
   if (!s.demo) diagnose(s, channels);
   if (s.skip > 0) { s.skip -= x.length; return; }
-  if (s.mode === 'range') onRange(s, x);
-  else onTone(s, x, channels[1]);
+  if (s.tone) onTone(s, x, channels[1]);
+  if (s.tx) onRange(s, x);
 }
 
 function onTone(s, x, y) {
@@ -252,13 +273,13 @@ function onTone(s, x, y) {
   const raw = new Float32Array(s.raw.length + x.length);
   raw.set(s.raw);
   raw.set(x, s.raw.length);
-  const bb = demodulate(raw, s.fs, s.fc, s.n0);
+  const bb = demodulate(raw, s.fs, s.fc, s.n0, !!s.dual);
   s.raw = raw.slice(bb.consumed);
   s.n0 += bb.consumed;
   s.re.push(...bb.re);
   s.im.push(...bb.im);
   if (s.trace?.state === 'recording') traceChunk(s, bb, n0, pos, y);
-  if (s.mode === 'breathing') {
+  if (s.breath) {
     const slow = s.slow;
     for (let i = 0; i < bb.re.length; i++) {
       slow.r += bb.re[i] / 50;
@@ -272,7 +293,7 @@ function onTone(s, x, y) {
     }
   }
   while (session === s && s.re.length >= 256) {
-    onFrame(s, dopplerFrame(s.re.slice(0, 256), s.im.slice(0, 256), bb.rate, s.fc, s.calib && s.frames >= 64 ? s.calib : null), bb.rate);
+    onFrame(s, dopplerFrame(s.re.slice(0, 256), s.im.slice(0, 256), bb.rate, s.fc, s.calib && s.frames >= 64 ? s.calib : null, s.dual ? DUAL.dopplerMaxHz : DOPPLER.maxHz), bb.rate);
     s.re.splice(0, 32);
     s.im.splice(0, 32);
   }
@@ -286,7 +307,7 @@ function onFrame(s, frame, rate) {
     if (s.deaf > 60) fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
     return;
   }
-  if (s.mode === 'doppler') {
+  if (s.doppler) {
     // the first frames after the settle time measure the still room, bin by bin
     if (s.frames++ < 64) {
       s.calib = s.calib ? s.calib.map((v, i) => Math.max(v, frame.power[i])) : frame.power;
@@ -294,7 +315,7 @@ function onFrame(s, frame, rate) {
       return;
     }
     if (frame.hits.length) spawnDoppler(frame.hits);
-    return;
+    if (!s.breath) return;
   }
   const slow = s.slow;
   if (slow.fresh < 20) return;
@@ -324,8 +345,18 @@ function onRange(s, x) {
     i += take;
     if (s.fill < RANGE_PERIOD) return;
     s.fill = 0;
-    const r = rangeStep(s.range, s.segment, s.tx, s.fs, DIRECT_PATH_M);
+    const r = rangeStep(s.range, s.segment, s.tx, s.fs, DIRECT_PATH_M, s.dual ?? undefined);
     s.range = r.state;
+    if (s.trace?.state === 'recording' && s.trace.kind === 'range') traceRange(s, r);
+    if (s.dual) {
+      // the tone carries on whatever the chirps do: no failure, no say(), no clearing of the Doppler dots
+      s.rangeStatus = r.status;
+      s.rdeaf = r.status === 'no-signal' ? s.rdeaf + 1 : 0;
+      s.room = r.status === 'live' ? r.room : [];
+      document.body.dataset.room = JSON.stringify(s.room.map((e) => [Math.round(e.range * 100) / 100, Math.round(e.excessDb)]));
+      if (s.rdeaf > 47) s.room = null; // null: the chirp is not heard, as against [] for a room with no steady echo
+      continue;
+    }
     if (r.status !== s.rangeStatus) {
       s.rangeStatus = r.status;
       if (r.status !== 'live') clearScene();
@@ -333,7 +364,7 @@ function onRange(s, x) {
         'no-signal': "Range: the mic can't pick out the chirp. Raise the volume.",
         locking: 'Range: finding the direct sound from the speakers.',
         calibrating: 'Range: keep still, learning the room.',
-        live: `Range: ready, ${RANGE.min} to ${RANGE.max} m. Move your hand.`,
+        live: 'Range: ready. Move your hand.',
       }[r.status]}`);
     }
     // one bad period is a clap; two seconds of them is a chirp nobody can hear
@@ -342,7 +373,9 @@ function onRange(s, x) {
       fail("The mic can't pick out the chirp. Raise the volume, then press Start again.");
       return;
     }
-    if (r.hits.length) spawnRange(r.hits);
+    // the stage still ends at 1.5 m; the gate reaches further, so what lies beyond is not drawn
+    const near = r.hits.filter((h) => h.range <= STAGE_M);
+    if (near.length) spawnRange(near);
   }
 }
 
@@ -351,7 +384,21 @@ function onRange(s, x) {
 const TRACE_SECONDS = 30;
 const traceTime = (t) => t.ch[0].re.length / t.rate;
 
+// Pressing Record starts a silent count (DELAY seconds, big on screen) so I can step away, then the recording.
 function startTrace(s) {
+  const t = s.trace = { state: 'countdown', endsAt: performance.now() + DELAY * 1000 };
+  const go = () => { if (s.trace === t && session === s) beginTrace(s); };
+  if (DELAY) setTimeout(go, DELAY * 1000); else go();
+}
+
+function beginTrace(s) {
+  if (s.mode === 'range') {
+    s.trace = {
+      state: 'recording', kind: 'range', began: new Date().toISOString(), live: 'Recording.',
+      t: [], status: [], mag: [], phase: [], background: [], room: [],
+    };
+    return;
+  }
   const decim = Math.round(s.fs / 1000);
   // first baseband sample that exists for both channels; channel 1 starts on a multiple of decim like channel 0
   const start = Math.ceil((s.n0 + s.raw.length) / decim) * decim;
@@ -396,6 +443,27 @@ function traceChunk(s, bb, n0, pos, y) {
   }
 }
 
+// Range recording: each chirp period's matched-filter output over the range bins, direct sound at bin 0, the clock-creep
+// correction already applied (so a still reflector keeps its phase); the learned background once a second; the room list every period.
+const rangeBins = (s) => Math.ceil(2 * (ROOM.max + 0.3) / C * s.fs);
+
+function traceRange(s, r) {
+  const t = s.trace, bins = rangeBins(s), time = t.t.length * RANGE_PERIOD / s.fs;
+  const polar = (re, im) => [Array.from(re.subarray(0, bins), (v, i) => Math.hypot(v, im[i])), Array.from(re.subarray(0, bins), (v, i) => Math.atan2(im[i], v))];
+  t.t.push(time);
+  t.status.push(r.status);
+  const [mag, phase] = r.profile ? polar(r.profile.re, r.profile.im) : [null, null];
+  t.mag.push(mag);
+  t.phase.push(phase);
+  t.room.push(r.status === 'live' ? r.room : null);
+  if (r.state.bgRe && t.t.length % Math.round(s.fs / RANGE_PERIOD) === 1) {
+    const [m, p] = polar(r.state.bgRe, r.state.bgIm);
+    t.background.push({ t: time, mag: m, phase: p });
+  }
+  t.live = `Recording ${Math.floor(time)} of ${TRACE_SECONDS} s. Chirp ${r.status}.`;
+  if (time >= TRACE_SECONDS) t.state = 'done';
+}
+
 function traceFrame(s, frame) {
   const t = s.trace;
   if (t?.state !== 'recording') return;
@@ -407,18 +475,8 @@ function traceFrame(s, frame) {
   });
 }
 
-function saveTrace(s) {
-  const t = s.trace;
-  if (t?.state !== 'done') return;
-  const channels = t.mono ? [t.ch[0]] : t.ch;
-  const body = {
-    format: 'sonar-trace-1', mode: s.mode, startedAt: t.began, carrierHz: s.fc, sampleRate: s.fs, basebandRate: t.rate,
-    selfTest: s.passed, track: s.track, userAgent: navigator.userAgent,
-    note: 'channels[i] is mic channel i, complex baseband (re, im) at carrierHz. levels[].phase = arg(ch0 . conj(ch1)) of the moving echo.',
-    channels, frames: t.frames, breathing: t.breaths, levels: t.levels,
-  };
-  // every number to 5 significant digits
-  const text = JSON.stringify(body, (k, v) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toPrecision(5)) : v));
+function download(s, body, digits) {
+  const text = JSON.stringify(body, (k, v) => (typeof v === 'number' && Number.isFinite(v) ? Number(v.toPrecision(digits)) : v));
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
   a.download = `sonar-trace-${s.mode}.json`;
@@ -426,15 +484,43 @@ function saveTrace(s) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+function saveTrace(s) {
+  const t = s.trace;
+  if (t?.state !== 'done') return;
+  if (t.kind === 'range') {
+    return download(s, {
+      format: 'sonar-trace-range-1', mode: 'range', startedAt: t.began, sampleRate: s.fs,
+      chirp: { f0: 18000, f1: 20500, period: RANGE_PERIOD }, periodSeconds: RANGE_PERIOD / s.fs,
+      bins: t.mag.find((m) => m)?.length ?? 0, binMetres: C / s.fs / 2, directPathM: DIRECT_PATH_M,
+      selfTest: s.passed, track: s.track, userAgent: navigator.userAgent,
+      note: 'Bin i is i samples after the direct speaker-to-mic sound, so range = i * binMetres + directPathM / 2. mag and phase (radians) '
+        + 'hold one chirp period each, null while the page is still finding the direct sound. status is the page\'s own state for that period. '
+        + 'background is the learned still room once a second; room is the steady echoes {range, excessDb} the page reported, null before it is live.',
+      t: t.t, status: t.status, mag: t.mag, phase: t.phase, background: t.background, room: t.room,
+    }, 4);
+  }
+  const channels = t.mono ? [t.ch[0]] : t.ch;
+  const body = {
+    format: 'sonar-trace-1', mode: s.mode, startedAt: t.began, carrierHz: s.fc, sampleRate: s.fs, basebandRate: t.rate,
+    selfTest: s.passed, track: s.track, userAgent: navigator.userAgent,
+    note: 'channels[i] is mic channel i, complex baseband (re, im) at carrierHz. levels[].phase = arg(ch0 . conj(ch1)) of the moving echo.',
+    channels, frames: t.frames, breathing: t.breaths, levels: t.levels,
+  };
+  download(s, body, 5);
+}
+
 function syncTrace(s) {
   const t = s?.trace;
-  const on = view === 'running' && !DEMO && !!s && (s.mode === 'doppler' || s.mode === 'breathing');
+  const on = view === 'running' && !DEMO && !!s && ['doppler', 'breathing', 'range'].includes(s.mode);
   $('trace').hidden = !on;
+  const counting = on && t?.state === 'countdown';
+  $('count').hidden = !counting;
+  if (counting) setText('count', String(Math.max(1, Math.ceil((t.endsAt - performance.now()) / 1000))));
   if (!on) return;
-  $('rec').hidden = t?.state === 'recording';
+  $('rec').hidden = t?.state === 'recording' || counting;
   $('rec').textContent = t ? 'Record again' : `Record ${TRACE_SECONDS} s`;
   $('save').hidden = t?.state !== 'done';
-  setText('rec-line', t ? (t.state === 'done' ? 'Recorded. Save the trace to a file.' : t.live) : '');
+  setText('rec-line', !t ? '' : counting ? 'Recording starts when the count ends.' : t.state === 'done' ? 'Recorded. Save the trace to a file.' : t.live);
 }
 
 // ---- The screen. A dot exists only because dsp.js returned a hit; the breathing strand only because it returned a wave. ----
@@ -474,7 +560,7 @@ function spawnRange(hits) {
   for (const h of hits.slice(0, 3)) {
     for (let j = clamp(Math.round(h.excessDb), 2, 24); j > 0; j--) {
       spawn({
-        r: clamp(h.range + 0.06 * gauss(), RANGE.min, RANGE.max),
+        r: clamp(h.range + 0.06 * gauss(), RANGE.min, STAGE_M),
         angle: clamp(degrees(14) * gauss(), -degrees(35), degrees(35)),
         alpha: strength(h.excessDb),
       });
@@ -601,10 +687,11 @@ function readout(label, value = '\u2014', unit = '') {
 }
 
 function updateReadout(s, now) {
-  if (s.mode === 'range') {
+  const m = looks(s.mode);
+  if (m === 'range') {
     if (last && now - last.t < 500) readout('Range', `\u2248 ${(Math.round(last.range * 20) / 20).toFixed(2)}`, 'm');
     else readout(s.rangeStatus === 'live' ? 'No echo' : 'Range');
-  } else if (s.mode === 'doppler') {
+  } else if (m === 'doppler') {
     if (s.frames < 64) readout('Learning the room');
     else if (last && now - last.t < 300) readout(last.velocity > 0 ? 'Toward' : 'Away', Math.abs(last.velocity).toFixed(1), 'm/s');
     else readout('Still');
@@ -641,7 +728,7 @@ function draw(now) {
   const bottom = !narrow ? 96 : view === 'running' ? 176 : 104;
   const o = { x: width / 2, y: height - bottom };
   const scale = Math.max(0, Math.min((height - bottom - top) / 1.5, (width / 2 - 16) / 0.7));
-  const name = mode();
+  const name = looks(mode());
   if (name !== 'breathing') drawStage(name, o, scale, width);
   syncTrace(session);
   if (view !== 'running') return;
@@ -658,6 +745,7 @@ $('rec').addEventListener('click', () => { if (session?.mode && !DEMO) startTrac
 $('save').addEventListener('click', () => saveTrace(session));
 for (const radio of document.querySelectorAll('input[name=mode]')) {
   radio.addEventListener('change', () => {
+    urlMode = null;
     if (session?.mode) startMode(session);
   });
 }

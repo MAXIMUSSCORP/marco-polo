@@ -35,14 +35,18 @@ export function fft(re, im, inverse = false) {
 }
 
 const filters = new Map();
-function lowpass(fs, decim) {
-  const key = `${fs}:${decim}`;
+// sharp: for the tone sent together with chirps. Decimating folds everything the filter lets through back into the
+// baseband, and a chirp 0.5 kHz away is hundreds of times louder than an echo, so the stopband must be far deeper
+// (Blackman-Harris, about 90 dB, instead of Hamming's 53) and start by 500 Hz. The price is a flat part to 250 Hz, not 350.
+function lowpass(fs, decim, sharp = false) {
+  const key = `${fs}:${decim}:${sharp}`;
   if (!filters.has(key)) {
-    const n = 16 * decim, h = new Float64Array(n);
+    const n = (sharp ? 32 : 16) * decim, h = new Float64Array(n), cutoff = sharp ? 375 : 450;
     let sum = 0;
     for (let i = 0; i < n; i++) {
-      const t = i - (n - 1) / 2, x = TAU * 450 * t / fs;
-      h[i] = (x ? Math.sin(x) / x : 1) * (0.54 - 0.46 * Math.cos(TAU * i / (n - 1)));
+      const t = i - (n - 1) / 2, x = TAU * cutoff * t / fs, u = TAU * i / (n - 1);
+      const window = sharp ? 0.35875 - 0.48829 * Math.cos(u) + 0.14128 * Math.cos(2 * u) - 0.01168 * Math.cos(3 * u) : 0.54 - 0.46 * Math.cos(u);
+      h[i] = (x ? Math.sin(x) / x : 1) * window;
       sum += h[i];
     }
     for (let i = 0; i < n; i++) h[i] /= sum;
@@ -53,8 +57,8 @@ function lowpass(fs, decim) {
 
 // Complex baseband at about 1 kHz. n0 is the absolute index of x[0], so that
 // streaming callers keep phase: drop `consumed` samples, add it to n0, repeat.
-export function demodulate(x, fs, fc, n0 = 0) {
-  const decim = Math.round(fs / 1000), h = lowpass(fs, decim);
+export function demodulate(x, fs, fc, n0 = 0, sharp = false) {
+  const decim = Math.round(fs / 1000), h = lowpass(fs, decim, sharp);
   const count = x.length < h.length ? 0 : Math.floor((x.length - h.length) / decim) + 1;
   const re = new Float64Array(count), im = new Float64Array(count);
   const consumed = count * decim;
@@ -95,7 +99,7 @@ export const DOPPLER = {
 };
 
 // re/im: a power-of-two frame of baseband. calib: per-bin still-room power, same indexing as `power`.
-export function dopplerFrame(re, im, rate, fc, calib = null) {
+export function dopplerFrame(re, im, rate, fc, calib = null, maxHz = DOPPLER.maxHz) {
   const n = re.length;
   const win = Float64Array.from(re, (_, i) => 0.5 - 0.5 * Math.cos(TAU * i / n));
   let wsum = 0, mr = 0, mi = 0;
@@ -110,7 +114,7 @@ export function dopplerFrame(re, im, rate, fc, calib = null) {
   const band = [];
   for (let k = 0; k < n; k++) {
     const f = (k < n / 2 ? k : k - n) * rate / n;
-    if (Math.abs(f) > DOPPLER.guardHz && Math.abs(f) <= DOPPLER.maxHz) band.push([k, f]);
+    if (Math.abs(f) > DOPPLER.guardHz && Math.abs(f) <= maxHz) band.push([k, f]);
   }
   const floor = median(band.map(([k]) => power[k])) + 1e-30;
   const carrierDb = db(carrier / floor);
@@ -309,14 +313,35 @@ export function makeChirp(fs, { period = RANGE_PERIOD, duration = 0.01, f0 = 180
   return out;
 }
 
+export const DUAL = {
+  guardHz: 500,   // nothing of the chirp closer than this to the tone
+  f0: 17800,
+  maxF1: 19400,
+  minBandHz: 500, // under this the range resolution is not worth sending
+  duration: 0.04, // nearly the whole 42.7 ms period: a slower sweep leaves less of the chirp's skirt near the tone
+  dopplerMaxHz: 250, // flat part of the sharp low-pass: 2.1 m/s at 20 kHz
+};
+
+// The steady tone plus a chirp band below it, sent together. The tone is moved to the nearest whole number of cycles
+// per chirp period, so that it leaks nothing into the matched filter (a tone that does not fit the period would
+// rotate from period to period and look like a moving echo). Null if the tone is too low to leave a band.
+export function dualSignal(fc, fs, period = RANGE_PERIOD) {
+  const bin = fs / period, tone = Math.round(fc / bin) * bin;
+  const f1 = Math.min(DUAL.maxF1, tone - DUAL.guardHz), bandwidth = f1 - DUAL.f0;
+  if (bandwidth < DUAL.minBandHz) return null;
+  return { tone, f0: DUAL.f0, f1, bandwidth, carrier: (DUAL.f0 + f1) / 2, tx: makeChirp(fs, { period, f0: DUAL.f0, f1, duration: DUAL.duration }) };
+}
+
 // Circular, complex (analytic) correlation of one period with the transmitted loop.
 // `late` (samples, may be fractional) is taken back out of the result.
-export function matchedFilter(x, tx, late = 0) {
+// `skip`: spectrum bins to blank in x first (the steady tone, when one is sent along; it fits the period, so it sits in one bin).
+export function matchedFilter(x, tx, late = 0, skip = []) {
   const n = tx.length;
   const re = Float64Array.from(x), im = new Float64Array(n);
   const tr = Float64Array.from(tx), ti = new Float64Array(n);
   fft(re, im);
   fft(tr, ti);
+  for (const k of skip) for (const j of [k - 1, k, k + 1, n - k - 1, n - k, n - k + 1]) re[j] = im[j] = 0;
   for (let k = 0; k < n; k++) {
     const gain = k === 0 || k === n / 2 ? 1 : k < n / 2 ? 2 : 0;
     const r = re[k] * tr[k] + im[k] * ti[k], i = im[k] * tr[k] - re[k] * ti[k];
@@ -329,7 +354,7 @@ export function matchedFilter(x, tx, late = 0) {
 }
 
 export const RANGE = {
-  min: 0.15, max: 1.5,  // metres
+  min: 0.15, max: 3,    // metres; a lag of 3 m is 840 of the 2048 samples, well inside the period
   lockRatio: 10,        // direct peak over the median of the profile; noise alone reaches about 3
   calibFrames: 30,
   alpha: 0.02,          // background EMA; a held-still hand fades with a time constant of about 2 s
@@ -338,19 +363,78 @@ export const RANGE = {
   calibTimes: 2,        // amplitude over the still-room maximum at the same lag
 };
 
-const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0, late: 0 });
+export const ROOM = {
+  minDb: 6,           // steady echo amplitude over the noise of one period (median residual); tune live
+  max: 3,             // metres
+  count: 8,
+  steadySeconds: 2,   // an echo must hold still this long before it is reported
+  change: 0.35,       // how much of its own size an echo's value may drift over the 2 s and still be the same echo
+  cell: 2,            // samples (7 mm) it may wander and still be the same echo
+  sidelobeDb: -30,    // closer than where the direct sound's own sidelobes fall below this, a steady echo cannot be told from them
+};
+
+// The chirp's own autocorrelation (magnitude, 1 at lag 0) and the lag after which it stays under ROOM.sidelobeDb.
+// Depends only on the chirp.
+const shapes = new WeakMap();
+function shape(tx) {
+  if (!shapes.has(tx)) {
+    const m = matchedFilter(tx, tx), acf = Float64Array.from(m.re, (v, i) => Math.hypot(v, m.im[i]) / Math.hypot(m.re[0], m.im[0]));
+    let last = 0;
+    for (let i = 1; i < tx.length / 2; i++) if (acf[i] > 10 ** (ROOM.sidelobeDb / 20)) last = i;
+    shapes.set(tx, { acf, guard: last });
+  }
+  return shapes.get(tx);
+}
+
+// The direct sound is hundreds of times stronger than any echo and its chirp sidelobes reach far beyond the guard,
+// so the learned background has the direct sound's own pattern taken out first: the best complex gain of the chirp's
+// autocorrelation, at the best sub-sample delay (5 trial delays, then a parabola through the residuals).
+const trials = [-0.5, -0.25, 0, 0.25, 0.5], templates = new WeakMap();
+function withoutDirect(re, im, tx) {
+  const n = tx.length, W = 300;
+  if (!templates.has(tx)) templates.set(tx, trials.map((d) => matchedFilter(tx, tx, -d)));
+  const fit = (t) => {
+    let a = 0, b = 0, tt = 0, xx = 0;
+    for (let j = -W; j <= W; j++) {
+      const i = (j + n) % n;
+      a += re[i] * t.re[i] + im[i] * t.im[i];
+      b += im[i] * t.re[i] - re[i] * t.im[i];
+      tt += t.re[i] ** 2 + t.im[i] ** 2;
+      xx += re[i] ** 2 + im[i] ** 2;
+    }
+    return { a: a / tt, b: b / tt, left: xx - (a * a + b * b) / tt };
+  };
+  const left = templates.get(tx).map((t) => fit(t).left);
+  const m = left.indexOf(Math.min(...left));
+  let d = trials[m];
+  if (m > 0 && m < trials.length - 1) {
+    const den = left[m - 1] - 2 * left[m] + left[m + 1];
+    if (den > 0) d += 0.25 * (left[m - 1] - left[m + 1]) / (2 * den);
+  }
+  const t = matchedFilter(tx, tx, -d), { a, b } = fit(t);
+  return {
+    re: Float64Array.from(re, (v, i) => v - (a * t.re[i] - b * t.im[i])),
+    im: Float64Array.from(im, (v, i) => v - (a * t.im[i] + b * t.re[i])),
+  };
+}
+
+const unlocked = () => ({ lag0: null, candidate: -9, stable: 0, off: 0, n: 0, late: 0, room: [] });
 
 // One chirp period of mic samples in, detections out. The direct speaker-to-mic peak is the time zero,
 // so no output or input latency is ever assumed. `directPathM` is the speaker-to-mic distance.
-export function rangeStep(state, segment, tx, fs, directPathM = 0) {
+// `dual` is what dualSignal returned when a tone is sent with the chirps (its `carrier` replaces the default one,
+// and its `tone` is blanked out of the matched filter). Besides `hits` (moving echoes) it returns `room`, the steady echoes
+// `{ range, excessDb }` (strongest first, excessDb over the noise of one period) and `profile`, this period's
+// matched-filter output with the direct sound at index 0 (null until locked).
+export function rangeStep(state, segment, tx, fs, directPathM = 0, { carrier = RANGE.carrier, tone = null } = {}) {
   state = state ?? unlocked();
   const n = tx.length;
-  const mf = matchedFilter(segment, tx, state.late);
+  const mf = matchedFilter(segment, tx, state.late, tone ? [Math.round(tone * n / fs)] : []);
   const mag = Float64Array.from(mf.re, (v, i) => Math.hypot(v, mf.im[i]));
   let peak = 0;
   for (let i = 1; i < n; i++) if (mag[i] > mag[peak]) peak = i;
   const apart = (a, b) => Math.min(Math.abs(a - b), n - Math.abs(a - b));
-  const none = (next, status) => ({ state: next, hits: [], status });
+  const none = (next, status) => ({ state: next, hits: [], room: [], profile: null, status });
 
   const heard = mag[peak] > RANGE.lockRatio * median(mag);
   if (state.lag0 !== null && (!heard || apart(peak, state.lag0) > 2)) {
@@ -364,7 +448,7 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0) {
     const stable = apart(peak, state.candidate) <= 1 ? state.stable + 1 : 1;
     if (stable < 5) return none({ ...state, candidate: peak, stable }, 'locking');
     return none({
-      lag0: peak, off: 0, n: 0, late: 0,
+      lag0: peak, off: 0, n: 0, late: 0, room: [],
       bgRe: rotate(mf.re, peak), bgIm: rotate(mf.im, peak), calib: new Float64Array(n),
     }, 'calibrating');
   }
@@ -374,9 +458,9 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0) {
   // Speaker and mic run on clocks a few ppm apart, so the whole period creeps. The direct sound's phase
   // gives the creep far below one sample; take it out of this period and remember it for the next.
   const dphi = Math.atan2(ci[0] * state.bgRe[0] - cr[0] * state.bgIm[0], cr[0] * state.bgRe[0] + ci[0] * state.bgIm[0]);
-  const step = -dphi * fs / (TAU * RANGE.carrier);
+  const step = -dphi * fs / (TAU * carrier);
   for (let i = 0; i < n; i++) {
-    const a = TAU * RANGE.carrier * step / fs, c = Math.cos(a), sn = Math.sin(a), r = cr[i];
+    const a = TAU * carrier * step / fs, c = Math.cos(a), sn = Math.sin(a), r = cr[i];
     cr[i] = r * c - ci[i] * sn;
     ci[i] = r * sn + ci[i] * c;
   }
@@ -389,15 +473,17 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0) {
     bgIm: state.bgIm.map((v, i) => v + alpha * (ci[i] - v)),
     calib: calibrating && state.n >= 10 ? state.calib.map((v, i) => Math.max(v, res[i])) : state.calib,
   };
-  if (calibrating) return none(next, 'calibrating');
+  const profile = { re: cr, im: ci };
+  if (calibrating) return { ...none(next, 'calibrating'), profile };
 
   const metres = (lag) => (lag * C / fs + directPathM) / 2;
-  const floor = RANGE.marginTimes * median(res);
+  const noise = median(res) + 1e-30, floor = RANGE.marginTimes * noise;
+  const limit = (i) => Math.max(floor, RANGE.calibTimes * state.calib[i]);
   const found = [];
   for (let i = 1; i < n / 2; i++) {
     const m = metres(i);
     if (m < RANGE.min || m > RANGE.max) continue;
-    const threshold = Math.max(floor, RANGE.calibTimes * state.calib[i]);
+    const threshold = limit(i);
     if (res[i] > threshold && res[i] >= res[i - 1] && res[i] >= res[i + 1]) {
       found.push({ lag: i, range: m, amp: res[i], excessDb: 2 * db(res[i] / threshold) });
     }
@@ -408,7 +494,36 @@ export function rangeStep(state, segment, tx, fs, directPathM = 0) {
     // within 24 samples is one echo; 15 dB under the strongest is as likely a chirp sidelobe as an object
     if (f.amp > found[0].amp * 0.18 && hits.every((h) => Math.abs(h.lag - f.lag) >= 24)) hits.push(f);
   }
-  return { state: next, hits, status: 'live' };
+
+  // Steady echoes are the peaks of the learned background. One counts once it has stayed put for steadySeconds,
+  // and never while something is moving at that lag (a hand being slowly absorbed into the background is still moving).
+  const clean = withoutDirect(next.bgRe, next.bgIm, tx);
+  const bg = Float64Array.from(clean.re, (v, i) => Math.hypot(v, clean.im[i]));
+  const { acf, guard: g } = shape(tx), need = noise * 10 ** (ROOM.minDb / 20), peaks = [];
+  for (let i = Math.max(2, g + 1); i < n / 2 - 1; i++) {
+    const m = metres(i);
+    if (m < RANGE.min) continue;
+    if (m > ROOM.max) break;
+    if (bg[i] < need || bg[i] < bg[i - 1] || bg[i] < bg[i + 1]) continue;
+    if ([-3, -2, -1, 0, 1, 2, 3].some((d) => res[i + d] > limit(i + d))) continue;
+    peaks.push({ lag: i, amp: bg[i], re: clean.re[i], im: clean.im[i] });
+  }
+  peaks.sort((a, b) => b.amp - a.amp);
+  const kept = [];
+  for (const p of peaks) {
+    // an echo that a stronger one's own sidelobe (with 3.5 dB to spare) could produce is not reported
+    if (kept.every((q) => p.amp > 1.5 * q.amp * acf[Math.abs(q.lag - p.lag)])) kept.push(p);
+  }
+  next.room = kept.map((p) => {
+    const old = state.room.find((c) => Math.abs(c.lag - p.lag) <= ROOM.cell);
+    // a still reflector keeps its complex value; a lump left by something moving about changes with every pass
+    if (old && Math.hypot(p.re - old.re, p.im - old.im) <= ROOM.change * old.amp) return { ...p, re: old.re, im: old.im, frames: old.frames + 1 };
+    return { ...p, frames: 1 };
+  });
+  const steady = Math.ceil(ROOM.steadySeconds * fs / n);
+  const room = next.room.filter((c) => c.frames >= steady).slice(0, ROOM.count)
+    .map((c) => ({ range: metres(c.lag), excessDb: 2 * db(c.amp / noise) }));
+  return { state: next, hits, room, profile, status: 'live' };
 }
 
 // Power of one frequency, Hann windowed so that speech and hum do not leak in.

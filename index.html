@@ -40,6 +40,8 @@
   #diag { position: fixed; right: 40px; bottom: 32px; max-width: 28ch; text-align: right; font: 13px/1.45 var(--mono); color: var(--grey); }
   #trace { position: fixed; top: 72px; right: 24px; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 44ch; text-align: right; font: 13px/1.45 var(--mono); color: var(--grey); }
   #trace div { display: flex; gap: 8px; }
+  #count { position: fixed; inset: 0; display: grid; place-items: center; margin: 0; font: 700 40vmin/1 var(--mono); color: #fff; pointer-events: none; }
+  #count[hidden] { display: none; }
   #tag { position: fixed; top: 6px; left: 50%; transform: translateX(-50%); white-space: nowrap; font: 12px/1 var(--mono); letter-spacing: .08em; background: #000; border: 1px solid #fff; padding: 5px 10px; }
   #bottom { display: contents; }
 
@@ -97,6 +99,7 @@
   <p id="status" role="status"></p>
 </div>
 <p id="diag"></p>
+<p id="count" hidden></p>
 <div id="trace" hidden>
   <div><button id="rec">Record 30 s</button> <button id="save" hidden>Save trace</button></div>
   <p id="rec-line"></p>
