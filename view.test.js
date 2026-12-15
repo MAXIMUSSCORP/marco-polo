@@ -5,7 +5,7 @@ import {
   stageLayout, allLayout, fanLimit, arcSpacing, arcAlpha, arcFlicker, arcFade, arcDots, spacingFactor,
   reconcileArcs, metresText, roomLine, stripX, DESK_BOTTOM, noEchoLabel, ARC_FLOOR, DOT_MIN,
   wallEcho, labelSize, labelDots, labelFade, labelAlpha, layoutLabels, LABEL_PITCH,
-  STAGE_M, dopplerStart, dopplerDotAt, dopplerDotFade,
+  STAGE_M, dopplerStart, dopplerDotAt, dopplerDotFade, selfTestSeconds, scanMinS, scanStart, scanStep, scanText,
 } from './view.js';
 
 const deg = (r) => r * 180 / Math.PI;
@@ -291,4 +291,60 @@ test('doppler dots: start anywhere on the stage and travel with the speed, with 
   assert.equal(dopplerDotFade(2.5), 1);
   assert.equal(dopplerDotFade(STAGE_M), 0);
   assert.ok(dopplerDotFade(STAGE_M - 0.1) > 0 && dopplerDotFade(STAGE_M - 0.1) < 1);
+});
+
+// ---- Room scan (Doppler and All): tone and chirps together until a wall is shown, then the chirps stop ----
+
+test('scan: length is at least double the self-test, ends 2 s after the wall is shown, capped at 30 s', () => {
+  assert.ok(Math.abs(selfTestSeconds(9) - 6.6) < 1e-9);
+  assert.ok(Math.abs(scanMinS(9) - 13.2) < 1e-9);
+  const wall = echo(1, 2.4, 12);
+  let s = scanStart();
+  assert.equal(s.phase, 'scanning');
+  // no wall: runs to the cap and ends with nothing found
+  for (let t = 0; t < 30; t += 0.5) { s = scanStep(s, t, null, scanMinS(9)); assert.equal(s.phase, 'scanning'); }
+  s = scanStep(s, 30, null, scanMinS(9));
+  assert.equal(s.phase, 'done');
+  assert.equal(s.wall, null);
+  // a wall shown at 12.6 s: not over before 14.6 s, and not before double the self-test
+  s = scanStart();
+  for (let t = 0; t < 12.6; t += 0.5) s = scanStep(s, t, null, 13.2);
+  s = scanStep(s, 12.6, wall, 13.2);
+  assert.equal(s.wallAt, 12.6);
+  s = scanStep(s, 14.0, wall, 13.2);
+  assert.equal(s.phase, 'scanning', 'less than 2 s after the wall');
+  s = scanStep(s, 14.7, wall, 13.2);
+  assert.equal(s.phase, 'done');
+  assert.equal(s.wall, wall);
+  assert.equal(s.endedAt, 14.7);
+  // a wall shown early still waits for double the self-test
+  s = scanStep(scanStart(), 3, wall, 13.2);
+  s = scanStep(s, 6, wall, 13.2);
+  assert.equal(s.phase, 'scanning');
+  s = scanStep(s, 13.2, wall, 13.2);
+  assert.equal(s.phase, 'done');
+});
+
+test('scan: a wall that goes restarts the 2 s, and a finished scan never restarts', () => {
+  const wall = echo(1, 2.4, 12);
+  let s = scanStep(scanStart(), 12, wall, 13.2);
+  s = scanStep(s, 13, null, 13.2);
+  assert.equal(s.wallAt, null);
+  s = scanStep(s, 14, wall, 13.2);
+  s = scanStep(s, 15.5, wall, 13.2);
+  assert.equal(s.phase, 'scanning');
+  s = scanStep(s, 16, wall, 13.2);
+  assert.equal(s.phase, 'done');
+  const done = s;
+  assert.equal(scanStep(done, 17, null, 13.2), done, 'done stays done');
+  assert.equal(scanStep(done, 40, wall, 13.2), done);
+});
+
+test('scan words', () => {
+  assert.equal(scanText(0), 'Scanning the room: 0 s. Keep still.');
+  assert.equal(scanText(7.9), 'Scanning the room: 7 s. Keep still.');
+  const live = { status: 'live', chirp: 'ok', step: 0.1, scanned: true };
+  assert.equal(roomLine({ ...live, room: [echo(1, 2.351)] }), 'ROOM wall at 2.4 m (from the scan)');
+  assert.equal(roomLine({ ...live, room: [] }), 'ROOM no wall found in the scan');
+  assert.equal(roomLine({ ...live, room: null, chirp: 'lost' }), "ROOM the mic can't pick out the chirp");
 });

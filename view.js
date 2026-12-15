@@ -163,14 +163,34 @@ const digits = (v, step) => roundTo(v, step).toFixed(step >= 0.1 ? 1 : 2);
 export const metresText = (v, step) => `${digits(v, step)} m`;
 
 // chirp: 'ok', 'lost' (heard before, not now), 'none' (the tone leaves no room to send one) or 'off' (?chirp=0). room: null when lost.
-export function roomLine({ room, status, chirp, step }) {
+// scanned: the chirps have stopped, so the wall (or its absence) is what the scan found, not a live reading.
+export function roomLine({ room, status, chirp, step, scanned = false }) {
   if (chirp === 'off') return 'ROOM no chirps: switched off by ?chirp=0';
   if (chirp === 'none') return 'ROOM no chirps: the tone is too low to leave room for them';
   if (chirp === 'lost' || room === null) return "ROOM the mic can't pick out the chirp";
   if (status !== 'live') return 'ROOM learning';
   const wall = wallEcho(room);
+  if (scanned) return wall ? `ROOM wall at ${metresText(wall.range, step)} (from the scan)` : 'ROOM no wall found in the scan';
   return wall ? `ROOM wall at ${metresText(wall.range, step)}` : 'ROOM no wall confirmed';
 }
+
+// ---- Room scan (Doppler and All). The chirp weakens the tone's echoes, so the chirps run only until a wall has been shown. ----
+// The self-test: 0.3 s of quiet, 1 s lead-in, 0.5 s per tone tried, 0.8 s tail. The scan lasts at least twice that, and until the
+// wall has been shown (wallEcho) for 2 s, but never past 30 s: with no wall by then it ends with nothing room-related drawn.
+export const SCAN = { capS: 30, afterWallS: 2 };
+export const selfTestSeconds = (tones) => 0.3 + 1 + tones * 0.5 + 0.8;
+export const scanMinS = (tones) => 2 * selfTestSeconds(tones);
+export const scanStart = () => ({ phase: 'scanning', wallAt: null, wall: null, endedAt: null });
+
+// scan: the last state; elapsedS: seconds of chirps heard; wall: wallEcho(room) now, or null. A finished scan is returned as it is.
+export function scanStep(scan, elapsedS, wall, minS = 0) {
+  if (scan.phase === 'done') return scan;
+  const wallAt = wall ? scan.wallAt ?? elapsedS : null;
+  const over = elapsedS >= SCAN.capS || (wallAt !== null && elapsedS - wallAt >= SCAN.afterWallS && elapsedS >= minS);
+  return { phase: over ? 'done' : 'scanning', wallAt, wall, endedAt: over ? elapsedS : null };
+}
+
+export const scanText = (elapsedS) => `Scanning the room: ${Math.floor(elapsedS)} s. Keep still.`;
 
 // The range readout's empty word. "No echo" would contradict the wall when it is drawn: it only means nothing moves.
 export const noEchoLabel = (room) => (wallEcho(room) ? 'No motion' : 'No echo');

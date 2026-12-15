@@ -7,6 +7,7 @@ import {
   ARC_POOL, STAGE_M, allLayout, dopplerDotAt, dopplerDotFade, dopplerStart, arcAlpha, arcDots, arcFade, arcFlicker, fanLimit,
   ARC_FLOOR, DOT_MIN, STRIP_MAX_MS, LABEL_PITCH, labelAlpha, labelDots, labelFade, layoutLabels,
   noEchoLabel, reconcileArcs, wallEcho, roomLine, roundTo, spacingFactor, stageLayout, stripX,
+  scanMinS, scanStart, scanStep, scanText, selfTestSeconds,
 } from './view.js';
 
 const LEVEL = 0.2;
@@ -153,7 +154,7 @@ async function start() {
     await record(s, Math.round(0.3 * fs));
     if (session !== s) return;
     const recording = record(s, Math.round((1 + TONES.length * 0.5 + 0.8) * fs));
-    $('progress').style.animationDuration = `${0.3 + 1 + TONES.length * 0.5 + 0.8}s`;
+    $('progress').style.animationDuration = `${selfTestSeconds(TONES.length)}s`;
     TONES.forEach((f, i) => {
       const osc = new OscillatorNode(s.ctx, { frequency: f });
       play(s, osc, s.ctx.currentTime + 1.2 + i * 0.5, 0.4);
@@ -188,6 +189,12 @@ function startMode(s) {
   const both = name === 'doppler' || name === 'all';
   s.dual = both && CHIRPS ? dualSignal(s.pick, fs) : null;
   s.fc = s.dual?.tone ?? s.pick;
+  // The chirps weaken the tone's echoes on this laptop, so they run only for a room scan (the demo has no room to scan)
+  s.chirping = !!s.dual;
+  s.scanning = !!s.dual && !s.demo;
+  s.scan = { state: scanStart(), periods: 0, elapsed: 0 };
+  s.scanned = null;
+  s.settle = 0;
   s.tone = name !== 'range';
   s.breath = name === 'breathing' || name === 'all';
   s.doppler = s.tone && name !== 'breathing';
@@ -207,7 +214,8 @@ function startMode(s) {
   s.range = null;
   s.tx = name === 'range' ? makeChirp(fs) : s.dual?.tx ?? null;
   s.chirp = both && !s.dual ? (CHIRPS ? 'none' : 'off') : 'ok';
-  say(`${s.passed} Keep still for a moment.${s.chirp === 'none' ? ' The tone is too low to leave room for chirps, so there is no room profile.' : s.chirp === 'off' ? ' Chirps are switched off (?chirp=0), so there is no room profile.' : ''}`);
+  if (s.scanning) say(`${s.passed} ${scanText(0)}`);
+  else say(`${s.passed} Keep still for a moment.${s.chirp === 'none' ? ' The tone is too low to leave room for chirps, so there is no room profile.' : s.chirp === 'off' ? ' Chirps are switched off (?chirp=0), so there is no room profile.' : ''}`);
 
   if (s.demo) {
     const next = simulate(name, fs, s.fc, CHIRPS), t0 = performance.now();
@@ -274,7 +282,7 @@ function onTone(s, x, y) {
   const raw = new Float32Array(s.raw.length + x.length);
   raw.set(s.raw);
   raw.set(x, s.raw.length);
-  const bb = demodulate(raw, s.fs, s.fc, s.n0, !!s.dual);
+  const bb = demodulate(raw, s.fs, s.fc, s.n0, s.chirping);
   s.raw = raw.slice(bb.consumed);
   s.n0 += bb.consumed;
   s.re.push(...bb.re);
@@ -294,7 +302,7 @@ function onTone(s, x, y) {
     }
   }
   while (session === s && s.re.length >= 256) {
-    onFrame(s, dopplerFrame(s.re.slice(0, 256), s.im.slice(0, 256), bb.rate, s.fc, s.calib && s.frames >= 64 ? s.calib : null, s.dual ? DUAL.dopplerMaxHz : DOPPLER.maxHz), bb.rate);
+    onFrame(s, dopplerFrame(s.re.slice(0, 256), s.im.slice(0, 256), bb.rate, s.fc, s.calib && s.frames >= 64 ? s.calib : null, s.chirping ? DUAL.dopplerMaxHz : DOPPLER.maxHz), bb.rate);
     s.re.splice(0, 32);
     s.im.splice(0, 32);
   }
@@ -311,7 +319,10 @@ function onFrame(s, frame, rate) {
     if (s.mode === 'all' && s.tx && s.rdeaf <= 47) { vdots = []; strand = lastVel = null; } else fail("The mic can't hear the tone any more. Raise the volume, then press Start again.");
     return;
   }
+  // the room must be still and the chirps weaken the tone: nothing of Doppler or breathing until the scan is over
+  if (s.scanning) return;
   if (s.doppler) {
+    if (s.settle > 0) { s.settle--; return; }
     // the first frames after the settle time measure the still room, bin by bin
     if (s.frames++ < 64) {
       s.calib = s.calib ? s.calib.map((v, i) => Math.max(v, frame.power[i])) : frame.power;
@@ -343,6 +354,39 @@ function onFrame(s, frame, rate) {
   if (s.mode === 'breathing') say(`${s.passed} ${s.breathText || 'Breathing figure ready.'}`);
 }
 
+// One chirp period heard. When the scan is over: chirps fade out, the tone plays on at the same frequency, Doppler learns the still room
+// again on the tone alone (its calibration from the scan holds chirp leakage), and the wall is kept as the scan found it.
+function tickScan(s) {
+  const elapsed = ++s.scan.periods * RANGE_PERIOD / s.fs;
+  s.scan.state = scanStep(s.scan.state, elapsed, wallEcho(s.room), scanMinS(TONES.length));
+  s.scan.elapsed = elapsed;
+  if (s.scan.state.phase === 'scanning') return say(`${s.passed} ${scanText(elapsed)}`);
+  const { wall } = s.scan.state;
+  s.scanning = s.chirping = false;
+  const chirp = s.sounds?.find((x) => x.node instanceof AudioBufferSourceNode);
+  if (chirp) {
+    const now = s.ctx.currentTime;
+    chirp.gain.gain.cancelScheduledValues(now);
+    chirp.gain.gain.setValueAtTime(chirp.gain.gain.value, now);
+    chirp.gain.gain.linearRampToValueAtTime(0, now + 0.1);
+    chirp.node.stop(now + 0.12);
+    s.sounds = s.sounds.filter((x) => x !== chirp);
+  }
+  s.tx = null;
+  s.range = null;
+  if (s.trace?.state === 'recording') s.trace.scanEndedAtS = traceTime(s.trace);
+  s.scanned = { found: !!wall, range: wall?.range ?? null, excessDb: wall?.excessDb ?? null, at: elapsed, rooms: s.room };
+  // chirp not heard at all (room null) stays null, so the screen keeps saying so
+  s.room = wall ? [wall] : s.room === null ? null : [];
+  s.re = []; s.im = [];
+  s.calib = null; s.frames = 0; s.settle = 16; s.deaf = 0;
+  s.slow = { re: [], im: [], r: 0, i: 0, n: 0, fresh: 0 };
+  s.breathText = `Collecting: 0 of ${BREATH.minSeconds} seconds. Sit still.`;
+  dots = []; vdots = []; lastRange = lastVel = strand = null;
+  syncArcs(s);
+  say(`${s.passed} Scan done: ${wall ? `wall at ${roundTo(wall.range, 0.1).toFixed(1)} m` : 'no wall found'}. Keep still while the room is learned.`);
+}
+
 function onRange(s, x) {
   for (let i = 0; i < x.length;) {
     const take = Math.min(x.length - i, RANGE_PERIOD - s.fill);
@@ -372,6 +416,8 @@ function onRange(s, x) {
       }
       syncArcs(s);
       if (s.mode === 'all' && s.rdeaf <= 47 && r.hits.length) spawnRange(r.hits);
+      if (s.scanning) tickScan(s);
+      if (!s.tx) return; // the scan ended: no more chirps
       continue;
     }
     if (r.status !== s.lastStatus) {
@@ -437,7 +483,7 @@ function traceChunk(s, bb, n0, pos, y) {
     const raw = new Float32Array(t.raw1.length + y.length - from);
     raw.set(t.raw1);
     raw.set(y.subarray(from), t.raw1.length);
-    const b = demodulate(raw, s.fs, s.fc, t.n1, !!s.dual);
+    const b = demodulate(raw, s.fs, s.fc, t.n1, s.chirping);
     t.raw1 = raw.slice(b.consumed);
     t.n1 += b.consumed;
     for (let k = 0; k < b.re.length; k++) { t.ch[1].re.push(b.re[k]); t.ch[1].im.push(b.im[k]); }
@@ -539,6 +585,13 @@ function saveTrace(s) {
       + 'range, when present, is the chirp pipeline recorded over the same seconds, as in a Range file.',
     channels, frames: t.frames, breathing: t.breaths, levels: t.levels,
     range: t.range ? rangeBody(s, t.range) : null,
+    // Doppler and All chirp only for the room scan: null with ?chirp=0 or when the tone leaves no room for chirps. endedAtTraceS is null
+    // when the scan ended before the recording began, and the range block then holds nothing after the scan.
+    scan: s.dual ? {
+      durationS: s.scanned ? s.scan.elapsed : null,
+      wall: s.scanned?.found ? { rangeM: s.scanned.range, excessDb: s.scanned.excessDb, measuredAtS: s.scanned.at, live: false } : null,
+      endedAtTraceS: t.scanEndedAtS ?? null,
+    } : null,
   };
   download(s, body, 5);
 }
@@ -574,6 +627,8 @@ function clearScene() {
   vdots = [];
   arcs = [];
   lastRange = lastVel = strand = null;
+  document.body.dataset.room = '[]';
+  document.body.dataset.wall = '';
 }
 
 const gauss = () => Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(TAU * Math.random());
@@ -751,7 +806,7 @@ function drawDots(now, lay) {
 // All: speed on a horizontal axis, away to the left. Nothing is drawn between the two guard ticks: slower does not show.
 function drawStrip(now, strip, drawH, s) {
   const mid = strip.y + drawH / 2, perHz = C / (2 * s.fc);
-  const vmax = Math.min((s.dual ? DUAL.dopplerMaxHz : DOPPLER.maxHz) * perHz, STRIP_MAX_MS), guard = DOPPLER.guardHz * perHz;
+  const vmax = Math.min((s.chirping ? DUAL.dopplerMaxHz : DOPPLER.maxHz) * perHz, STRIP_MAX_MS), guard = DOPPLER.guardHz * perHz;
   const zero = strip.x + strip.w / 2, gx = stripX(guard, vmax, strip) - zero;
   g.globalAlpha = 1;
   g.fillStyle = '#888';
@@ -801,10 +856,12 @@ function head(p, label, value = '—', unit = '') {
 
 const rangeHead = (s, now, step) => {
   if (lastRange && now - lastRange.t < 500) head('r', 'Range', `≈ ${roundTo(lastRange.range, step).toFixed(step >= 0.1 ? 1 : 2)}`, 'm');
+  else if (s.scanning || s.scanned) head('r', 'Range');
   else head('r', s.rangeStatus === 'live' && s.rdeaf < 48 ? noEchoLabel(s.room) : 'Range');
 };
 const dopplerHead = (p, s, now) => {
   if (s.toneLost) head(p, 'Doppler');
+  else if (s.scanning) head(p, 'Scanning the room');
   else if (s.frames < 64) head(p, 'Learning the room');
   else if (lastVel && now - lastVel.t < 300) head(p, lastVel.velocity > 0 ? 'Toward' : 'Away', Math.abs(lastVel.velocity).toFixed(1), 'm/s');
   else head(p, 'Still');
@@ -812,14 +869,16 @@ const dopplerHead = (p, s, now) => {
 const breathHead = (p, s) => head(p, 'Breaths per minute', strand && !s.toneLost ? strand.bpm.toFixed(0) : undefined);
 
 function updateReadouts(s, now, name) {
-  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp !== 'ok' ? s.chirp : s.room === null ? 'lost' : 'ok', step }));
+  const room = (step) => setText('room', roomLine({ room: s.room, status: s.rangeStatus, chirp: s.chirp !== 'ok' ? s.chirp : s.room === null ? 'lost' : 'ok', step, scanned: !!s.scanned }));
   if (name === 'range') { rangeHead(s, now, 0.05); room(0.05); }
   else if (name === 'doppler') { dopplerHead('r', s, now); room(0.1); }
   else if (name === 'breathing') breathHead('r', s);
   else {
     rangeHead(s, now, 0.1);
     room(0.1);
-    setText('r-state', s.chirp === 'none' ? 'No chirps: the tone is too low to leave room for them.'
+    setText('r-state', s.scanning ? scanText(s.scan.elapsed ?? 0)
+      : s.scanned ? (s.scanned.found ? 'Wall measured in the scan. Range is not live.' : 'No wall found in the scan. Range is not live.')
+      : s.chirp === 'none' ? 'No chirps: the tone is too low to leave room for them.'
       : s.chirp === 'off' ? 'No chirps: switched off by ?chirp=0.'
       : s.room === null ? "The mic can't pick out the chirp. Raise the volume."
         : s.rangeStatus !== 'live' ? 'Keep still, learning the room.' : '');
