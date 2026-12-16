@@ -1,4 +1,4 @@
-// What the screen draws and says, as pure functions, so the numbers in the layout can be tested.
+// What the screen draws and says, as pure functions, so the layout numbers can be tested.
 const TAU = 2 * Math.PI;
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 

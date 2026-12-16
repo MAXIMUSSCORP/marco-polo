@@ -191,8 +191,8 @@ function startMode(s) {
   const both = name === 'doppler' || name === 'all';
   s.dual = both && CHIRPS ? dualSignal(s.pick, fs) : null;
   s.fc = s.dual?.tone ?? s.pick;
-  // The chirps weaken the tone's echoes on this laptop, so Doppler chirps only for a room scan (the demo has no room to scan).
-  // All keeps its chirps for the whole run: it accepts its weaker tone echoes.
+  // The chirps weaken the tone's echoes on the dev laptop, so Doppler chirps only for a room scan (the demo has no room to scan).
+  // All keeps its chirps for the whole run: its weaker tone echoes are accepted.
   s.chirping = !!s.dual;
   s.scanning = name === 'doppler' && !!s.dual && !s.demo;
   s.scan = { state: scanStart(), periods: 0, elapsed: 0 };
@@ -451,7 +451,7 @@ function onRange(s, x) {
 const TRACE_SECONDS = 30;
 const traceTime = (t) => t.ch[0].re.length / t.rate;
 
-// Pressing Record starts a silent count (DELAY seconds, big on screen) so I can step away, then the recording.
+// Pressing Record starts a silent count (DELAY seconds, big on screen) so the user can step away, then the recording.
 function startTrace(s) {
   const t = s.trace = { state: 'countdown', endsAt: performance.now() + DELAY * 1000 };
   const go = () => { if (s.trace === t && session === s) beginTrace(s); };
@@ -896,7 +896,7 @@ function updateReadouts(s, now, name) {
   }
 }
 
-// In All the three panels sit where the layout puts them; everywhere else the stylesheet does.
+// In All the three panels sit where the layout code puts them; everywhere else the stylesheet does.
 let placed = '';
 function placeDom(all) {
   const key = all ? `${innerWidth}x${innerHeight}x${all.hero.o.y}` : '';
@@ -934,7 +934,7 @@ function draw(now) {
   const all = name === 'all' ? allLayout(width, height) : null;
   const wide = width > 600;
   if (name === 'breathing') {
-    // the single breathing screen is the design's: no arcs, the strand across the stage
+    // the single breathing screen has no arcs, the strand across the stage
     const top = wide ? 160 : 150, bottom = wide ? 96 : running ? 176 : 104;
     if (running) drawStrand(now, 24, width - 48, top, height - top - bottom);
   } else {

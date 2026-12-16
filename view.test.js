@@ -1,4 +1,4 @@
-// The screen's geometry and wording as pure functions: numbers come from the layout.
+// The screen's geometry and wording as pure functions.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -11,7 +11,7 @@ import {
 const deg = (r) => r * 180 / Math.PI;
 const seq = (...v) => { let i = 0; return () => v[i++ % v.length]; };
 
-test('stage: fixed 3 m, sizes from the layout', () => {
+test('stage: fixed 3 m, sizes fixed by the layout', () => {
   const d = stageLayout(1440, 900, true);
   assert.deepEqual([d.o.x, d.o.y, d.top, d.S, d.left, d.right], [720, 804, 160, 214, 24, 1416]);
   const p = stageLayout(390, 844, true);
@@ -39,7 +39,7 @@ test('fan: 70 degrees, or the screen edge when that is narrower', () => {
   assert.ok(deg(fanLimit(allLayout(1440, 900).hero, 3)) < 70);
 });
 
-test('All view: the the layout rectangles', () => {
+test('All view: the layout rectangles', () => {
   const a = allLayout(1440, 900);
   assert.equal(a.wide, true);
   assert.deepEqual([a.hero.o.x, a.hero.o.y, a.hero.S, a.hero.left, a.hero.right, a.hero.top], [488, 804, 214, 24, 952, 160]);
